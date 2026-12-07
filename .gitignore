@@ -1,0 +1,13 @@
+__pycache__/
+.ida-user/
+.angr-runtime/
+.tmp/
+cases/
+traces/
+dist/
+# Local Codex MCP configuration with machine-specific absolute paths.
+.codex/
+# Internal requirements and engineering specs, kept local only.
+docs/
+# Agent instructions for this workspace, kept local only.
+AGENTS.md
