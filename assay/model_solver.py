@@ -205,8 +205,9 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
             report["detail"] += f"（搜索固定了 {report['pins']['count']} 次指针解引用，这些固定不计入字段。）"
         concretized = sum(1 for item in found.get("search", {}).get("stubs", []) if "symbolic_args" in item)
         if concretized:
-            report["warning"] = (f"搜索时有 {concretized} 次桩调用把符号内存具体化，路径约束可能漏掉这些字节；"
-                                 "把该桩的 behavior 设为 angr 可让比较保持符号化。")
+            report["warning"] = (f"搜索时有 {concretized} 次桩调用把符号内存具体化，路径约束可能漏掉这些字节。"
+                                 "读内存的桩（memcmp、strlen 等）保留内置 behavior 即可，搜索会自动换成 angr 过程模型；"
+                                 "显式设为 angr 会让固定输入复跑用不上这个桩。")
         return report
     spans = (*config.case.spans, *config.buffers)
     memory_candidates = [item for item in found["candidate"] if item.get("kind") != "stub_input"]
