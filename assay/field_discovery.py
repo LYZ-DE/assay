@@ -133,12 +133,12 @@ def _deciding_ranges(found, variables, pins=()) -> list[dict]:
     The constraints the search added to pin a pointer dereference are skipped: they record the
     search's own choice, not a condition the program put on the input.
     """
-    from .path_solver import variable_owner
+    from .path_solver import pin_key, variable_owner
 
-    ignored = {id(constraint) for item in pins for constraint in item.get("constraints", ())}
+    ignored = {pin_key(constraint) for item in pins for constraint in item.get("constraints", ())}
     mentioned = set()
     for constraint in found.solver.constraints:
-        if id(constraint) in ignored:
+        if pin_key(constraint) in ignored:
             continue
         for variable in getattr(constraint, "variables", frozenset()):
             owner = variable_owner(variable, variables)

@@ -47,6 +47,14 @@ class BranchFieldTests(unittest.TestCase):
         def __init__(self, *variables):
             self.variables = frozenset(variables)
 
+    class StructuralConstraint:
+        def __init__(self, key, *variables):
+            self.key = key
+            self.variables = frozenset(variables)
+
+        def hash(self):
+            return self.key
+
     class Successor:
         def __init__(self, constraints):
             self.solver = type("Solver", (), {"constraints": constraints})()
@@ -56,6 +64,14 @@ class BranchFieldTests(unittest.TestCase):
         program = self.Constraint("input_1_1_8")
         successors = [self.Successor([pin, program])]
         self.assertEqual(branch_fields(successors, 0, ["input_0", "input_1"]), ["input_0", "input_1"])
+        self.assertEqual(branch_fields(successors, 0, ["input_0", "input_1"], [{"constraints": [pin]}]),
+                         ["input_1"])
+
+    def test_a_rebuilt_pin_with_the_same_structure_is_still_ignored(self):
+        pin = self.StructuralConstraint(7, "input_0_1_64")
+        rebuilt = self.StructuralConstraint(7, "input_0_1_64")
+        program = self.StructuralConstraint(8, "input_1_1_8")
+        successors = [self.Successor([rebuilt, program])]
         self.assertEqual(branch_fields(successors, 0, ["input_0", "input_1"], [{"constraints": [pin]}]),
                          ["input_1"])
 

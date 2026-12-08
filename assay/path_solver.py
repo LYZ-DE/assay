@@ -79,17 +79,27 @@ def variable_owner(variable: str, names) -> str | None:
     return None
 
 
+def pin_key(constraint):
+    """Identify a constraint the search added itself.
+
+    claripy can hand back an equal constraint as a new object, so the structure hash is used
+    when the constraint provides one and the object identity otherwise.
+    """
+    structural = getattr(constraint, "hash", None)
+    return ("hash", structural()) if callable(structural) else ("id", id(constraint))
+
+
 def branch_fields(successors, before: int, field_names, pins=()) -> list[str]:
     """Fields named by the constraints a branching step added, in declaration order.
 
     The constraints the search added to pin a pointer are skipped: they record its own choice,
     not a condition the program put on the input.
     """
-    ignored = {id(constraint) for record in pins for constraint in record.get("constraints", ())}
+    ignored = {pin_key(constraint) for record in pins for constraint in record.get("constraints", ())}
     mentioned = set()
     for successor in successors:
         for constraint in successor.solver.constraints[before:]:
-            if id(constraint) in ignored:
+            if pin_key(constraint) in ignored:
                 continue
             for variable in getattr(constraint, "variables", frozenset()):
                 owner = variable_owner(variable, field_names)

@@ -74,6 +74,14 @@ class DecidingRangeTests(unittest.TestCase):
         def __init__(self, *variables):
             self.variables = frozenset(variables)
 
+    class StructuralConstraint:
+        def __init__(self, key, *variables):
+            self.key = key
+            self.variables = frozenset(variables)
+
+        def hash(self):
+            return self.key
+
     class Found:
         def __init__(self, constraints):
             self.solver = type("Solver", (), {"constraints": constraints})()
@@ -89,6 +97,18 @@ class DecidingRangeTests(unittest.TestCase):
         self.assertEqual(_deciding_ranges(found, variables),
                          [{"address": 0x2000, "size": 16, "kind": "buffer"},
                           {"address": 0x3000, "size": 8, "kind": "data"}])
+        self.assertEqual(_deciding_ranges(found, variables, [{"constraints": [pin]}]),
+                         [{"address": 0x2000, "size": 16, "kind": "buffer"}])
+
+    def test_a_rebuilt_pin_with_the_same_structure_is_still_ignored(self):
+        from assay.field_discovery import _deciding_ranges
+
+        pin = self.StructuralConstraint(7, "chunk_3000_1_64")
+        rebuilt = self.StructuralConstraint(7, "chunk_3000_1_64")
+        program = self.StructuralConstraint(8, "chunk_2000_1_8")
+        variables = {"chunk_3000": {"kind": "data", "address": 0x3000, "size": 8},
+                     "chunk_2000": {"kind": "buffer", "address": 0x2000, "size": 16}}
+        found = self.Found([rebuilt, program])
         self.assertEqual(_deciding_ranges(found, variables, [{"constraints": [pin]}]),
                          [{"address": 0x2000, "size": 16, "kind": "buffer"}])
 

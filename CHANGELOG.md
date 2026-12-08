@@ -10,9 +10,12 @@
 - **旧名保持兼容。** `ASSAY_CASE_DIR`、`ASSAY_ANGR_PYTHON` 优先，旧名 `LQEMU_CASE_DIR`、`LQEMU_ANGR_PYTHON` 仍可读取；`%LOCALAPPDATA%\Assay` 不存在而 `%LOCALAPPDATA%\Lqemu` 存在时继续使用旧数据目录。已保存的运行配置、案例和轨迹格式不变。升级时需把 `plugins` 里的 `function_workbench.dll` 与 `lqemu_ida.py` 移出。
 - **保存文件扩展名改为 Assay。** 新文件使用 `.assay-analysis.json`、`.assay-test.json`、`.assay-paths.json`；筛选器仍列出旧的 `.lqanalysis.json`、`.lqtest.json`、`.lqpaths.json`，已有文件可以直接打开。
 - **发行包改为打包 DLL。** `Build-AssayPackage.py` 现在打包 `dist\Assay-<版本>-windows-x64` 里的 `assay.dll`、`SHA256SUMS.txt`、README、LICENSE 以及 MCP 桥接所需的 `assay/` 源码，默认版本取自 `Build-Assay.py` 的 `VERSION`；不再打包源码版插件 `assay_ida.py` 与源码安装脚本。
+- **README 补充安装与接入说明。** 增加 angr 运行时的创建命令、官方 IDA MCP 的启动方式，以及发行包里独立 `run_mcp.py` 的定位；测试依赖移到 `requirements-dev.txt`，缺少 PySide6 时相关测试整体跳过。
 
 ### 修复
 
+- angr 子进程改用专用结果通道：计算期间把标准输出让给依赖的日志，答案最后单独写回，依赖打印一行日志不再让解析失败；错误回报带上异常类型。
+- 指针固定产生的约束改按结构哈希识别（claripy 的 `hash()`，没有该接口时退回对象身份），claripy 交回等价的约束对象时不再被误当成程序自身的条件。
 - 轨迹对比不再把超时截断的运行报成分歧：最后一条指令未能确认时返回 `inconclusive` 与 `unconfirmed_instruction`，保留 `recorded_length` 对正常结束的判定。
 - 源码安装脚本改为枚举 `assay` 目录，不再漏装模块（此前缺少 `path_solver.py`、`ida_path_dialog.py` 与 `mcp_server.py`）。
 - `Start-AssayIda.ps1` 不再写死本机 IDA 路径，改为 `-IdaHome`、`IDADIR` 或自动探测。

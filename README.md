@@ -21,6 +21,18 @@ Assay 是 IDA Pro 9.5（Windows x64）的插件。在 IDA 里选定函数或指�
 - 可选：`wasmtime>=51.0.0,<52`，用于运行 WASM 导出。
 - 可选：独立的 angr 运行时，用于求解与字段发现；用 `ASSAY_ANGR_PYTHON` 指定解释器。
 
+### angr 运行时
+
+默认位置是数据目录下的 `.angr-runtime`，用 `uv` 准备：
+
+```powershell
+$runtime = Join-Path $env:LOCALAPPDATA 'Assay\.angr-runtime'
+uv venv --python 3.13 $runtime
+uv pip install --python (Join-Path $runtime 'Scripts\python.exe') angr==10.0.7
+```
+
+已有 angr 环境时，把 `ASSAY_ANGR_PYTHON` 指向它的 `python.exe`。
+
 ## 安装
 
 把 `assay.dll` 复制到 `%APPDATA%\Hex-Rays\IDA Pro\plugins`（设置过 `IDAUSR` 时用该目录下的 `plugins`），重启 IDA。发行包 `Assay-<版本>-windows-x64.zip` 解压后即含该 DLL 和 `SHA256SUMS.txt`。
@@ -46,6 +58,18 @@ Assay 是 IDA Pro 9.5（Windows x64）的插件。在 IDA 里选定函数或指�
 | `assay_discover_fields` | 不声明输入位置，找出决定目标地址的输入字节 |
 | `assay_trace_query` / `assay_trace_compare` | 查询已保存的轨迹，比较两次执行 |
 
+## 通过 IDA MCP 调用
+
+`run_ida_mcp.py` 在 Hex-Rays 官方 IDA MCP 上增加上面的 `assay_*` 工具，需要 `ida-mcp` 包。工作目录设为仓库或发行包解压目录，`IDADIR` 指向 IDA 安装目录：
+
+```powershell
+uv run --no-project --with ida-mcp==20261028.0.3 --with unicorn==2.1.2 python run_ida_mcp.py
+```
+
+在支持本地 stdio MCP 的客户端里登记这条命令即可。GUI 使用自定义数据目录时，给这个进程设置同样的 `ASSAY_CASE_DIR`。
+
+发行包里的 `run_mcp.py` 是独立的 MCP 服务（`open_case`、`run` 等 10 个工具），不连接 IDA，只对导出的 case 运行；新接入不需要它。
+
 ## 从源码构建
 
 需要 Visual Studio 2022、CMake 3.25 以上和 [IDA 9.5 SDK](https://github.com/HexRaysSA/ida-sdk)：
@@ -57,7 +81,7 @@ python Build-AssayPackage.py
 
 第一条生成 `dist\Assay-<版本>-windows-x64\assay.dll` 和 `SHA256SUMS.txt`；第二条打成 `dist\Assay-<版本>-windows-x64.zip`，其中还有 README、LICENSE 和 MCP 桥接所需的源码。正式分发时可用 `--sign-thumbprint` 与 `--timestamp-url` 做 Authenticode 签名。
 
-不需要 IDA 也能先自检：`python examples/headless_tour.py` 会用内置的最小函数演示验证、轨迹对比、导入桩和按分支求解。运行测试用 `python -m pytest tests -q`。
+不需要 IDA 也能先自检：`python examples/headless_tour.py` 会用内置的最小函数演示验证、轨迹对比、导入桩和按分支求解。运行测试先装 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest tests -q`。
 
 ## 许可
 

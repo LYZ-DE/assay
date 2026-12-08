@@ -26,7 +26,7 @@ def command() -> tuple[str, list[str], Path]:
         python = default_data_dir() / ".angr-runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     interpreter = Path(python).resolve()
     if not interpreter.is_file():
-        raise ValueError("未找到 Assay 的 angr Python 环境。安装方式见 README 的 angr 小节。")
+        raise ValueError("未找到 Assay 的 angr Python 环境。安装方式见 README 的「angr 运行时」一节。")
     if native_dll:
         from . import _bootstrap
 
@@ -76,7 +76,8 @@ def response(stdout: bytes, stderr: bytes = b"") -> dict:
         diagnostics = stderr.decode("utf-8", errors="replace").strip().splitlines()
         raise RuntimeError(diagnostics[-1] if diagnostics else "angr 没有返回结果。") from error
     if "error" in document:
-        raise RuntimeError(document["error"])
+        kind = document.get("error_type")
+        raise RuntimeError(f"{kind}: {document['error']}" if kind else document["error"])
     return document["result"]
 
 
@@ -129,6 +130,10 @@ def _invoke(payload: bytes, *, timeout: int) -> dict:
 
 
 def _main():
+    # A dependency that prints to stdout would corrupt the JSON answer, so the real stream is
+    # kept aside and everything else goes to stderr until the result is ready.
+    answer = sys.stdout
+    sys.stdout = sys.stderr
     try:
         content = sys.stdin.buffer.read(4 * MAX_IMAGE + 1)
         if len(content) > 4 * MAX_IMAGE:
@@ -170,8 +175,10 @@ def _main():
                 value = run(case, **document["options"])
         result = {"result": value}
     except Exception as error:
-        result = {"error": str(error)}
-    sys.stdout.write(json.dumps(result, ensure_ascii=True) + "\n")
+        result = {"error": str(error), "error_type": type(error).__name__}
+    sys.stdout = answer
+    answer.write(json.dumps(result, ensure_ascii=True) + "\n")
+    answer.flush()
 
 
 if __name__ == "__main__":

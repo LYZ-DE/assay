@@ -13,7 +13,8 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent
 DLL_NAME = "assay.dll"
 # The MCP bridges import the `assay` package, so the sources travel with the DLL.
-ROOT_FILES = ("README.md", "requirements.txt", "requirements-wasm.txt", "run_ida_mcp.py", "run_mcp.py")
+ROOT_FILES = ("README.md", "requirements-dev.txt", "requirements.txt", "requirements-wasm.txt",
+              "run_ida_mcp.py", "run_mcp.py")
 
 
 def build_version() -> str:

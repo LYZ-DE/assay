@@ -2,6 +2,10 @@
 
 import unittest
 
+import pytest
+
+pytest.importorskip("PySide6", reason="需要 PySide6")
+
 from assay.ida_discover_dialog import render_discover_report
 
 

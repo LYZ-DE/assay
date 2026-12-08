@@ -5,6 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
+pytest.importorskip("PySide6", reason="需要 PySide6")
+
 from assay.file_names import (ANALYSIS_FILTER, ANALYSIS_SUFFIX, LEGACY_ANALYSIS_SUFFIX, LEGACY_PATHS_SUFFIX,
                               LEGACY_SUITE_SUFFIX, PATHS_FILTER, PATHS_SUFFIX, SUITE_FILTER, SUITE_SUFFIX,
                               name_filter, with_suffix)
