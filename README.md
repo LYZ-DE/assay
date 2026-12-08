@@ -68,6 +68,8 @@ uv run --no-project --with ida-mcp==20261028.0.3 --with unicorn==2.1.2 python ru
 
 在支持本地 stdio MCP 的客户端里登记这条命令即可。GUI 使用自定义数据目录时，给这个进程设置同样的 `ASSAY_CASE_DIR`。
 
+从源码目录运行桥接时，angr 运行时默认在仓库下的 `.angr-runtime`；也可以用 `ASSAY_ANGR_PYTHON` 指向别处。
+
 发行包里的 `run_mcp.py` 是独立的 MCP 服务（`open_case`、`run` 等 10 个工具），不连接 IDA，只对导出的 case 运行；新接入不需要它。
 
 ## 从源码构建

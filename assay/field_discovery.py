@@ -113,20 +113,6 @@ def _symbolic_regions(sources: dict[str, bytes], chunk_size: int) -> list[tuple[
     return regions
 
 
-MEMORY_BEHAVIORS = frozenset({"memcmp", "strlen", "strstr", "strcspn", "strtol"})
-
-
-def _symbolic_search_stubs(stubs):
-    """Use angr's own models for the stubs that read guest memory, so they stay symbolic."""
-    from .stubs import parse_stubs, stubs_to_json
-
-    requests = stubs_to_json(parse_stubs(list(stubs)))
-    for item in requests:
-        if item["behavior"] in MEMORY_BEHAVIORS:
-            item["behavior"] = "angr"
-    return requests
-
-
 def _deciding_ranges(found, variables, pins=()) -> list[dict]:
     """Merge the symbolic regions that appear in the path constraints of the goal state.
 
@@ -194,15 +180,19 @@ def _candidate(found, ranges, symbolic=None) -> list[dict]:
 def discover(case: Case, spec: dict, *, args=None, registers=None, stubs=()) -> dict:
     """Symbolize captured memory and report the ranges that decide the goal.
 
-    Set stub_inputs in the spec to also symbolize the bytes the configured stubs hand to the
-    program. A target that reads a file or standard input has no other input to solve for.
+    Stubs that read guest memory use angr's own procedure models during the search, so the
+    bytes they compare stay symbolic. Set stub_inputs in the spec to also symbolize the bytes
+    the configured stubs hand to the program. A target that reads a file or standard input has
+    no other input to solve for.
     """
-    from .stubs import SymbolicInputs
+    from .stubs import SymbolicInputs, symbolic_search_stubs
 
     chunk_size = int(spec.get("chunk_size", DEFAULT_CHUNK_SIZE))
     max_chunks = int(spec.get("max_chunks", DEFAULT_MAX_CHUNKS))
     sources = _stub_sources(stubs) if spec.get("stub_inputs") else {}
-    search_stubs = _symbolic_search_stubs(stubs) if sources else None
+    # A stub that reads guest memory has to compare symbolic bytes, so the search always uses
+    # angr's own model for it; a builtin model would pin the bytes and hide the dependency.
+    search_stubs = symbolic_search_stubs(stubs) if stubs else None
     symbolic = SymbolicInputs(sources, _symbolic_regions(sources, chunk_size)) if sources else None
     chunks, skipped = plan_chunks(case, chunk_size, max_chunks, spec.get("regions"))
     pins = []
@@ -220,8 +210,12 @@ def discover(case: Case, spec: dict, *, args=None, registers=None, stubs=()) -> 
     ranges = _deciding_ranges(found, variables, pins)
     total = sum(item["size"] for item in ranges)
     if ranges and total <= MAX_REFINE_BYTES and len(ranges) <= MAX_REFINE_RANGES:
+        # Read-only bytes stay at their captured value while the writable ones are refined:
+        # they are not inputs, and a solver free to choose them would make the candidate
+        # meaningless. They are still reported, because the comparison depends on them.
+        read_only = [item for item in ranges if item["kind"] == "data"]
         bytes_regions = [(item["address"] + offset, 1, item["kind"]) for item in ranges
-                         if item["kind"] != "stub_input" for offset in range(item["size"])]
+                         if item["kind"] not in ("stub_input", "data") for offset in range(item["size"])]
         stub_regions = [(item["source"], item["offset"] + offset, 1) for item in ranges
                         if item["kind"] == "stub_input" for offset in range(item["size"])]
         refined_symbolic = SymbolicInputs(sources, stub_regions) if stub_regions else None
@@ -230,12 +224,17 @@ def discover(case: Case, spec: dict, *, args=None, registers=None, stubs=()) -> 
             case, spec, bytes_regions, args, registers, stubs, refined_pins,
             refined_symbolic, search_stubs)
         if refined is not None:
-            ranges = _deciding_ranges(refined, refined_variables, refined_pins)
+            ranges = sorted(_deciding_ranges(refined, refined_variables, refined_pins) + read_only,
+                            key=_sort_key)
             found = refined
             symbolic = refined_symbolic
             result["refined"] = True
             result["search"] = refined_search
             result["pins"] = pin_summary(refined_pins)
+        elif bytes_regions or stub_regions:
+            # The coarse search only reached the goal by changing read-only data as well.
+            result["status"] = "no_solution"
+            result["detail"] = "决定目标的只读数据保持捕获值时无法到达目标，只改变可写输入不够。"
     for item in ranges:
         if item["kind"] == "stub_input":
             result["fields"].append({"source": item["source"], "offset": item["offset"],
@@ -243,5 +242,5 @@ def discover(case: Case, spec: dict, *, args=None, registers=None, stubs=()) -> 
         else:
             result["fields"].append({"address": hex(item["address"]), "size": item["size"],
                                      "kind": item["kind"], "writable": item["kind"] != "data"})
-    result["candidate"] = _candidate(found, ranges, symbolic)
+    result["candidate"] = _candidate(found, [item for item in ranges if item["kind"] != "data"], symbolic)
     return result

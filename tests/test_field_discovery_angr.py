@@ -49,6 +49,23 @@ STUB_REQUESTS = [{"name": "fopen", "behavior": "fopen",
                  {"name": "fgets", "behavior": "fgets"}]
 
 
+MEMCMP_ENTRY, MEMCMP_INPUT, MEMCMP_KEY, MEMCMP_STUB = 0x1000, 0x3000, 0x4000, 0x5000
+# mov rcx, 0x3000 ; mov rdx, 0x4000 ; mov r8, 8 ; call memcmp ; test eax, eax ; jne .fail ;
+# .ok: mov eax, 1 ; ret ; .fail: mov eax, 2 ; ret
+# A Win64 call passes the arguments in rcx, rdx and r8, so a procedure model that assumes
+# System V would read the wrong registers.
+MEMCMP_CODE = bytes.fromhex(
+    "48b90030000000000000" "48ba0040000000000000" "49c7c008000000" "e8e03f0000" "85c0" "7506"
+    "b801000000" "c3" "b802000000" "c3")
+MEMCMP_GOAL = MEMCMP_ENTRY + 0x24
+MEMCMP_CASE = Case("x86_64", "win64", MEMCMP_ENTRY, MEMCMP_ENTRY + len(MEMCMP_CODE),
+                   (Span(MEMCMP_ENTRY, MEMCMP_CODE, "code"),
+                    Span(MEMCMP_INPUT, bytes(8), "buffer"),
+                    Span(MEMCMP_KEY, b"ASSAYKEY", "data")),
+                   "memcmp_fixture", imports={MEMCMP_STUB: "memcmp"})
+MEMCMP_REQUESTS = [{"name": "memcmp", "behavior": "memcmp"}]
+
+
 def _angr_runtime_available():
     try:
         from assay.angr_runner import command
@@ -109,6 +126,48 @@ class StubInputDiscoveryTests(unittest.TestCase):
                           stubs=STUB_REQUESTS)
         self.assertEqual(result["stub_inputs"], [])
         self.assertFalse([item for item in result["fields"] if item["kind"] == "stub_input"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("angr"), "需要 angr 运行时")
+class MemoryStubConventionTests(unittest.TestCase):
+    def _discover(self, stubs):
+        from assay.field_discovery import discover
+
+        return discover(MEMCMP_CASE, {"find": hex(MEMCMP_GOAL), "avoid": [], "chunk_size": 256,
+                                     "max_chunks": 16, "instructions": 400, "timeout_ms": 20000},
+                         stubs=stubs)
+
+    def _assert_the_key_was_found(self, result):
+        self.assertEqual(result["status"], "candidate")
+        self.assertIn({"address": hex(MEMCMP_INPUT), "size": 8, "kind": "buffer", "writable": True},
+                      result["fields"])
+        # The constant it is compared with stays read-only and is reported, never solved for.
+        self.assertIn({"address": hex(MEMCMP_KEY), "size": 8, "kind": "data", "writable": False},
+                      result["fields"])
+        candidate = next(item for item in result["candidate"] if item["address"] == hex(MEMCMP_INPUT))
+        self.assertEqual(candidate["hex"], b"ASSAYKEY".hex())
+
+    def test_a_builtin_memcmp_stub_keeps_the_compared_bytes_symbolic(self):
+        self._assert_the_key_was_found(self._discover(MEMCMP_REQUESTS))
+
+    def test_an_explicit_angr_memcmp_reads_the_win64_argument_registers(self):
+        self._assert_the_key_was_found(self._discover([{"name": "memcmp", "behavior": "angr"}]))
+
+
+@unittest.skipUnless(importlib.util.find_spec("unicorn") and _angr_runtime_available(),
+                     "需要 unicorn 与 angr 运行时")
+class VerifiedMemoryStubTests(unittest.TestCase):
+    def test_a_win64_memcmp_candidate_passes_the_fixed_input_replay(self):
+        from assay.model_solver import discover_fields
+        from assay.run_config import RunConfig
+        from assay.stubs import parse_stubs
+
+        config = RunConfig(MEMCMP_CASE, (), {}, (), signature=None, stubs=parse_stubs(MEMCMP_REQUESTS))
+        report = discover_fields(config, MEMCMP_GOAL, instructions=400, timeout_ms=20000)
+        self.assertEqual(report["status"], "verified")
+        self.assertIn({"address": hex(MEMCMP_INPUT), "size": 8, "kind": "buffer", "writable": True},
+                      report["fields"])
+        self.assertEqual(report["replay"]["stop"]["checkpoint"]["address"], hex(MEMCMP_GOAL))
 
 
 @unittest.skipUnless(importlib.util.find_spec("unicorn") and _angr_runtime_available(),

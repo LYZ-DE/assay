@@ -158,11 +158,23 @@ if '_assay_emulator' not in globals():
 """
 
 
+def _checked(response: dict[str, Any]) -> dict[str, Any]:
+    """Fail loudly when the IDA side did not answer with a result object.
+
+    Every Assay call answers with an object. Anything else means the call produced no report,
+    so it is raised as a tool error instead of being handed to the model as text.
+    """
+    result = response["result"]
+    if not isinstance(result, dict):
+        raise RuntimeError(result if isinstance(result, str) and result
+                           else f"Assay returned {type(result).__name__} instead of a result object.")
+    return result
+
+
 async def _invoke(method: str, instance_id: str | None, **arguments: Any) -> dict[str, Any]:
     payload = json.dumps(arguments, ensure_ascii=True)
     code = f"{SETUP}_assay_emulator.{method}(**_assay_json.loads({payload!r}))"
-    response = await execute_python(code, instance_id=instance_id)
-    return response["result"]
+    return _checked(await execute_python(code, instance_id=instance_id))
 
 
 @tool(title="List or run WebAssembly exports in IDA")
@@ -179,8 +191,7 @@ async def assay_wasm(export: str | None = None, args: list[int | str] | None = N
     payload = json.dumps(dict(export=export, args=args, fuel=fuel), ensure_ascii=True)
     code = (f"{IMPORT_PATH}_assay_import(_assay_name + '.ida_wasm').wasm_request("
             f"**_assay_json.loads({payload!r}))")
-    response = await execute_python(code, instance_id=instance_id)
-    return response["result"]
+    return _checked(await execute_python(code, instance_id=instance_id))
 
 
 @tool(title="Inspect a Assay target, session, or saved run configuration")
@@ -703,6 +714,8 @@ async def assay_discover_fields(config_id: str, find: str, avoid: list[str] | No
     mapped address instead of ending the search, and pins lists every such choice. Pass
     scope="accessed" to symbolize only the memory a baseline run touched, which is much cheaper
     on a large captured stack but cannot see memory the goal path would read for the first time.
+    Stubs that read guest memory (memcmp, strlen, strstr, strcspn, strtol) use angr's own
+    procedure models during the search, so the bytes they compare stay symbolic.
     Pass stub_inputs=True to also symbolize the bytes the configured stubs hand to the program,
     which is the only input a target that reads a file or standard input has; such fields are
     reported with source and offset instead of an address, and the candidate is written back

@@ -646,6 +646,22 @@ def new_stub_state(stubs: tuple[Stub, ...]) -> StubState:
     return StubState(files, stdin)
 
 
+MEMORY_BEHAVIORS = frozenset({"memcmp", "strlen", "strstr", "strcspn", "strtol"})
+
+
+def symbolic_search_stubs(stubs):
+    """Use angr's own models for the stubs that read guest memory, so they stay symbolic.
+
+    A builtin model pins a symbolic argument to one model, which drops the bytes it read from
+    the path constraints and makes a memory comparison look independent of the input.
+    """
+    requests = stubs_to_json(parse_stubs(list(stubs)))
+    for item in requests:
+        if item["behavior"] in MEMORY_BEHAVIORS:
+            item["behavior"] = "angr"
+    return requests
+
+
 def prepare_angr_stubs(project, case: Case, stubs: tuple[Stub, ...]):
     """Hook angr-only stubs with angr's own procedure models.
 
@@ -653,8 +669,15 @@ def prepare_angr_stubs(project, case: Case, stubs: tuple[Stub, ...]):
     names angr cannot model at all. A stub angr has no model for falls back to the builtin
     behavior of the same import when one exists.
     """
+    from angr import calling_conventions
     from angr.procedures import SIM_PROCEDURES
 
+    from .angr_backend import CALL_CONVENTIONS
+
+    # A procedure model without a calling convention falls back to the project default, which is
+    # System V on AMD64 and reads the wrong registers for a Win64 target.
+    convention = CALL_CONVENTIONS.get((case.arch, case.abi))
+    cc = getattr(calling_conventions, convention)(project.arch) if convention else None
     table, _, _ = bind_stubs(case, stubs)
     direct, hooked, missing = [], [], []
     for stub in stubs:
@@ -675,7 +698,7 @@ def prepare_angr_stubs(project, case: Case, stubs: tuple[Stub, ...]):
             continue
         for address, item in table.items():
             if item is stub:
-                project.hook(address, procedure(project=project))
+                project.hook(address, procedure(project=project, cc=cc))
                 hooked.append({"address": hex(address), "name": stub.name})
     return tuple(direct), hooked, missing
 

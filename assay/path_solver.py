@@ -231,10 +231,13 @@ def _walk(project, initial, case, code, return_pc, spec, stubs=None, stub_state=
 def solve(case, request, *, args=None, registers=None, stubs=()):
     from angr import claripy
 
-    from .stubs import bind_stubs, new_stub_state, parse_stubs, prepare_angr_stubs
+    from .stubs import (bind_stubs, new_stub_state, parse_stubs, prepare_angr_stubs,
+                        symbolic_search_stubs)
 
     spec = normalize_request(case, request)
-    configured = parse_stubs(list(stubs))
+    # A stub that reads guest memory must compare symbolic bytes, so the search and its replay
+    # use angr's own model for it instead of a builtin one that pins them.
+    configured = parse_stubs(symbolic_search_stubs(stubs))
     pins = []
     project, initial, code, _, return_pc, _ = prepare_state(case, args, registers, pins=pins)
     direct, hooked, missing = prepare_angr_stubs(project, case, configured)

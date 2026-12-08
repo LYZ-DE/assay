@@ -190,7 +190,9 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
     report["pins"] = found.get("pins", {"count": 0, "events": []})
     if found["status"] in {"no_solution", "budget_exhausted", "blocked"}:
         report["status"] = found["status"]
-        if found["status"] == "budget_exhausted":
+        if found.get("detail"):
+            report["detail"] = found["detail"]
+        elif found["status"] == "budget_exhausted":
             report["detail"] = ("搜索在预算内没有走完：可以增大 instructions 或 timeout_ms，"
                                 "或用 scope=\"accessed\" 只符号化基线运行访问过的内存。")
         return report
@@ -201,6 +203,10 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
                             "换输入不会改变它。")
         if report["pins"]["count"]:
             report["detail"] += f"（搜索固定了 {report['pins']['count']} 次指针解引用，这些固定不计入字段。）"
+        concretized = sum(1 for item in found.get("search", {}).get("stubs", []) if "symbolic_args" in item)
+        if concretized:
+            report["warning"] = (f"搜索时有 {concretized} 次桩调用把符号内存具体化，路径约束可能漏掉这些字节；"
+                                 "把该桩的 behavior 设为 angr 可让比较保持符号化。")
         return report
     spans = (*config.case.spans, *config.buffers)
     memory_candidates = [item for item in found["candidate"] if item.get("kind") != "stub_input"]
