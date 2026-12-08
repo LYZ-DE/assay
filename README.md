@@ -1,6 +1,6 @@
 # Assay
 
-Assay 是 IDA Pro 9.5（Windows x64）的插件。在 IDA 里选定函数或指令范围，用 Unicorn 复跑它，用 angr 求解能到达指定地址的输入，再用固定输入复跑核对结论。人在面板里操作，模型可以通过 Hex-Rays 官方 IDA MCP 的 `assay_*` 工具复用同一份配置。
+Assay 是 IDA Pro 9.5（Windows x64）的插件。在 IDA 里选定函数或指令范围，用 Unicorn 复跑，用 angr 求解能到达指定地址的输入。模型可以通过 Hex-Rays 官方 IDA MCP 的 `assay_*` 调用。
 
 ## 功能
 
