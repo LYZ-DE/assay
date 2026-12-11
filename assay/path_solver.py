@@ -89,17 +89,20 @@ def pin_key(constraint):
     return ("hash", structural()) if callable(structural) else ("id", id(constraint))
 
 
-def branch_fields(successors, before: int, field_names, pins=()) -> list[str]:
+def branch_fields(successors, before: set[int], field_names, pins=()) -> list[str]:
     """Fields named by the constraints a branching step added, in declaration order.
 
-    The constraints the search added to pin a pointer are skipped: they record its own choice,
-    not a condition the program put on the input.
+    before holds the identities of the constraints the state already carried. The solver groups
+    constraints by variable, so a new one is not appended at the end of the flat list and the
+    step's additions are the objects that were not there before. The constraints the search
+    added to pin a pointer are skipped: they record its own choice, not a condition the
+    program put on the input.
     """
     ignored = {pin_key(constraint) for record in pins for constraint in record.get("constraints", ())}
     mentioned = set()
     for successor in successors:
-        for constraint in successor.solver.constraints[before:]:
-            if pin_key(constraint) in ignored:
+        for constraint in successor.solver.constraints:
+            if id(constraint) in before or pin_key(constraint) in ignored:
                 continue
             for variable in getattr(constraint, "variables", frozenset()):
                 owner = variable_owner(variable, field_names)
@@ -203,7 +206,7 @@ def _walk(project, initial, case, code, return_pc, spec, stubs=None, stub_state=
                 continue
             dispatched += 1
             previous_pc = pc
-            before = len(state.solver.constraints)
+            before = {id(item) for item in state.solver.constraints}
             successors = project.factory.successors(state, irsb=block)
             pending.extend(successors.flat_successors)
             if len(successors.flat_successors) > 1 and field_names:

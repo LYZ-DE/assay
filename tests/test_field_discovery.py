@@ -188,5 +188,35 @@ class DiscoverFieldsTests(unittest.TestCase):
         self.assertIn('scope="all"', report["warning"])
 
 
+class RefineFailureTests(unittest.TestCase):
+    """Only a refined search that ran out of paths may claim the goal is unreachable."""
+
+    RANGE = {"kind": "buffer", "address": KEY, "size": 1}
+
+    def _discover(self, refined_status):
+        from assay.field_discovery import discover
+
+        coarse = (object(), {"status": "candidate", "stubs": []}, {}, [], [])
+        refined = (None, {"status": refined_status, "stubs": []}, {}, [], [])
+        with mock.patch("assay.field_discovery._search", side_effect=[coarse, refined]), \
+                mock.patch("assay.field_discovery._deciding_ranges", return_value=[dict(self.RANGE)]), \
+                mock.patch("assay.field_discovery._candidate", return_value=[]):
+            return discover(CASE, {"find": hex(OK), "avoid": []})
+
+    def test_a_refined_search_without_a_path_claims_impossibility(self):
+        result = self._discover("no_solution")
+        self.assertEqual(result["status"], "no_solution")
+        self.assertIn("只改变可写输入不够", result["detail"])
+
+    def test_a_refined_search_that_stopped_early_keeps_the_coarse_evidence(self):
+        for status in ("blocked", "budget_exhausted"):
+            with self.subTest(status=status):
+                result = self._discover(status)
+                self.assertEqual(result["status"], "candidate")
+                self.assertIn(status, result["warning"])
+                self.assertEqual(result["fields"],
+                                 [{"address": hex(KEY), "size": 1, "kind": "buffer", "writable": True}])
+
+
 if __name__ == "__main__":
     unittest.main()

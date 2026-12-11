@@ -196,52 +196,34 @@ class Emulator(Sessions):
         return compare_traces(left_trace_id, right_trace_id, address_mode=address_mode,
                               register=register, max_rows=max_rows, continuation=continuation)
 
-    def solve_path(self, config_id: str, spec: dict, stubs: list[dict] | None = None) -> dict:
-        from dataclasses import replace
-        from .run_config import load_config, with_stubs
-        from .angr_runner import invoke_path
-        from .stubs import stubs_to_json
+    def capture_target(self, address: int | str | None = None, end: int | str | None = None) -> dict:
+        """Return the captured case as a document, so a long run can happen outside IDA."""
+        return {"case": _capture_target(address, end).to_json()}
 
-        config = with_stubs(load_config(config_id), stubs)
-        case = replace(config.case, spans=config.case.spans + config.buffers)
-        return {**invoke_path(case, spec, args=list(config.args), registers=config.registers,
-                              stubs=stubs_to_json(config.stubs)),
-                "config_id": config_id}
+    def solve_path(self, config_id: str, spec: dict, stubs: list[dict] | None = None) -> dict:
+        from .model_solver import solve_path_config
+
+        return solve_path_config(config_id, spec, stubs)
 
     def run_angr(self, address: int | str | None = None, end: int | str | None = None,
                  **options) -> dict:
-        """Run one concrete path with ABI arguments from the current IDB."""
-        from .angr_runner import invoke
+        """Run one concrete path with ABI arguments from the current IDB or a saved configuration."""
+        from .model_solver import run_angr_case, run_angr_config
 
         config_id = options.pop("config_id", None)
         if config_id is not None:
-            from dataclasses import replace
-            from .run_config import load_config, with_stubs
-            from .stubs import stubs_to_json
-
             if address is not None or end is not None:
                 raise ValueError("运行配置已经指定目标，请省略 address 和 end。")
-            config = with_stubs(load_config(config_id), options.pop("stubs", None))
-            if options.get("args") is None:
-                options["args"] = list(config.args)
-            options["registers"] = {**config.registers, **(options.get("registers") or {})}
-            options["stubs"] = stubs_to_json(config.stubs)
-            case = replace(config.case, spans=config.case.spans + config.buffers)
-            return {**invoke(case, **options), "config_id": config_id}
-        return invoke(_capture_target(address, end), **options)
+            return run_angr_config(config_id, **options)
+        return run_angr_case(_capture_target(address, end).to_json(), **options)
 
     def run_regression(self, suite: dict, address: int | str | None = None,
                        end: int | str | None = None, *, config_id: str | None = None, **limits) -> dict:
         """Check fixed input vectors against the current or a saved target."""
-        from .angr_runner import invoke_regression
+        from .model_solver import run_regression_case, run_regression_config
 
         if config_id is not None:
-            from .run_config import load_config
-
             if address is not None or end is not None:
                 raise ValueError("A run configuration already specifies its target; omit address and end")
-            config = load_config(config_id)
-            result = invoke_regression(config.case, suite, buffers=config.buffers, registers=config.registers,
-                                       default_args=config.args, **limits)
-            return {**result, "config_id": config_id}
-        return invoke_regression(_capture_target(address, end), suite, **limits)
+            return run_regression_config(config_id, suite, **limits)
+        return run_regression_case(_capture_target(address, end).to_json(), suite, **limits)

@@ -20,6 +20,9 @@
 - 字段发现与路径求解在搜索时默认把读客体内存的桩（`memcmp`、`strlen`、`strstr`、`strcspn`、`strtol`）换成 angr 过程模型。内置模型会把符号内存具体化，路径约束里不留这些字节，于是「不依赖任何输入」的结论是错的；仍有桩调用具体化内存时，`no_dependency` 报告会给出警告，并建议保留内置 behavior——显式设为 `angr` 会让固定输入复跑用不上这个桩。
 - 字段发现的细化搜索只符号化可写字节，只读数据保持捕获值。此前只读常量也被重新符号化，求解器可以随意给常量选值，与常量比较的输入候选因此没有意义；固定常量后到不了目标时，报告改为 `no_solution` 并说明只改变可写输入不够。
 - 官方 IDA MCP 桥接增加结果检查：IDA 侧没有返回结果对象时抛错。这是防御性加固，工具失败本来就以 MCP 错误返回。
+- 字段影响诊断不再假设新约束追加在列表末尾。这个 angr 按变量分组保存约束，指针固定记录的约束与分支影响改为按约束对象的身份差分；此前会把别的变量的约束算进当前分支。
+- 字段发现的细化搜索只有在确实走完且无解时才报告「只读数据保持捕获值时无法到达目标」；细化搜索受阻或预算耗尽时保留粗搜索的字段与候选，并给出警告。
+- 官方 IDA MCP 的 `assay_solve_path`、`assay_angr`、`assay_regression` 以及会话版的 `assay_verify`、`assay_verify_batch` 改在服务端线程里执行（抓取仍在 IDA 侧），不再阻塞 IDA 主线程。
 - 轨迹对比不再把超时截断的运行报成分歧：最后一条指令未能确认时返回 `inconclusive` 与 `unconfirmed_instruction`，保留 `recorded_length` 对正常结束的判定。
 - 源码安装脚本改为枚举 `assay` 目录，不再漏装模块（此前缺少 `path_solver.py`、`ida_path_dialog.py` 与 `mcp_server.py`）。
 - `Start-AssayIda.ps1` 不再写死本机 IDA 路径，改为 `-IdaHome`、`IDADIR` 或自动探测。

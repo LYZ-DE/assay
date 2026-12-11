@@ -221,6 +221,14 @@ class Sessions:
             config = snapshot_config(self._get(session_id))
         return verify_batch(with_syscalls(with_stubs(config, stubs), syscalls), cases, **limits)
 
+    def session_config(self, session_id: str) -> dict:
+        """Return the session's original inputs as a configuration document, running nothing."""
+        from .run_config import config_document
+        from .verification import snapshot_config
+
+        with self._lock:
+            return config_document(snapshot_config(self._get(session_id)))
+
     def configure_trace(self, session_id: str, breakpoints: list[str] | None = None,
                         probes: list[dict[str, str]] | None = None) -> dict[str, int]:
         with self._lock:

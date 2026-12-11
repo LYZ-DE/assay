@@ -152,6 +152,11 @@ def export_config(case: Case, *, args=(), registers=None, buffers=(), signature=
                       "checkpoints": {} if checkpoints is None else checkpoints,
                       "stubs": stubs_to_json(parse_stubs(list(stubs))),
                       "syscalls": parse_syscalls(syscalls)})
+    return save_record("run-configs", config_document(config), limit=MAX_CONFIG_BYTES, label="Run configuration")
+
+
+def config_document(config: RunConfig) -> dict:
+    """Encode a configuration as the document a run configuration record stores."""
     document = {"version": 1, "case": config.case.to_json(), "args": [hex(value) for value in config.args],
                 "registers": {name: hex(value) for name, value in config.registers.items()},
                 "buffers": [span.to_json() for span in config.buffers], "signature": config.signature}
@@ -161,7 +166,12 @@ def export_config(case: Case, *, args=(), registers=None, buffers=(), signature=
         document["stubs"] = stubs_to_json(config.stubs)
     if config.syscalls is not None:
         document["syscalls"] = config.syscalls
-    return save_record("run-configs", document, limit=MAX_CONFIG_BYTES, label="Run configuration")
+    return document
+
+
+def parse_config(document: dict) -> RunConfig:
+    """Validate a configuration document that did not come from the local store."""
+    return _decode(document)
 
 
 def load_config(config_id: str) -> RunConfig:

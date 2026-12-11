@@ -10,12 +10,62 @@ from dataclasses import replace
 from .case import number
 from .engine import ACCESS_CHUNK, MAX_STEPS, MAX_TIMEOUT_MS, Session
 from .models import Model
-from .run_config import RunConfig, with_stubs, with_syscalls
+from .run_config import RunConfig, load_config, with_stubs, with_syscalls
 from .stubs import stubs_to_json
 from .verification import verify_fixed_input
 
 
 STATUSES = ("verified", "candidate_pending", "no_solution", "missing_state", "budget_exhausted", "blocked")
+
+
+def solve_path_config(config_id: str, spec: dict, stubs=None) -> dict:
+    """Search a saved configuration for a path; needs no open database."""
+    from .angr_runner import invoke_path
+
+    config = with_stubs(load_config(config_id), stubs)
+    case = replace(config.case, spans=config.case.spans + config.buffers)
+    return {**invoke_path(case, spec, args=list(config.args), registers=config.registers,
+                          stubs=stubs_to_json(config.stubs)),
+            "config_id": config_id}
+
+
+def run_angr_config(config_id: str, **options) -> dict:
+    """Run one concrete angr path for a saved configuration; needs no open database."""
+    from .angr_runner import invoke
+
+    config = with_stubs(load_config(config_id), options.pop("stubs", None))
+    if options.get("args") is None:
+        options["args"] = list(config.args)
+    options["registers"] = {**config.registers, **(options.get("registers") or {})}
+    options["stubs"] = stubs_to_json(config.stubs)
+    case = replace(config.case, spans=config.case.spans + config.buffers)
+    return {**invoke(case, **options), "config_id": config_id}
+
+
+def run_angr_case(document: dict, **options) -> dict:
+    """Run one concrete angr path for a captured case document."""
+    from .angr_runner import invoke
+    from .case import Case
+
+    return invoke(Case.from_json(document), **options)
+
+
+def run_regression_config(config_id: str, suite: dict, **limits) -> dict:
+    """Run fixed regression vectors against a saved configuration; needs no open database."""
+    from .angr_runner import invoke_regression
+
+    config = load_config(config_id)
+    result = invoke_regression(config.case, suite, buffers=config.buffers, registers=config.registers,
+                               default_args=config.args, **limits)
+    return {**result, "config_id": config_id}
+
+
+def run_regression_case(document: dict, suite: dict, **limits) -> dict:
+    """Run fixed regression vectors against a captured case document."""
+    from .angr_runner import invoke_regression
+    from .case import Case
+
+    return invoke_regression(Case.from_json(document), suite, **limits)
 
 
 def _apply_inputs(config: RunConfig, inputs: list[dict]) -> RunConfig:

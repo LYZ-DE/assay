@@ -63,8 +63,8 @@ class BranchFieldTests(unittest.TestCase):
         pin = self.Constraint("input_0_1_64")
         program = self.Constraint("input_1_1_8")
         successors = [self.Successor([pin, program])]
-        self.assertEqual(branch_fields(successors, 0, ["input_0", "input_1"]), ["input_0", "input_1"])
-        self.assertEqual(branch_fields(successors, 0, ["input_0", "input_1"], [{"constraints": [pin]}]),
+        self.assertEqual(branch_fields(successors, set(), ["input_0", "input_1"]), ["input_0", "input_1"])
+        self.assertEqual(branch_fields(successors, set(), ["input_0", "input_1"], [{"constraints": [pin]}]),
                          ["input_1"])
 
     def test_a_rebuilt_pin_with_the_same_structure_is_still_ignored(self):
@@ -72,14 +72,14 @@ class BranchFieldTests(unittest.TestCase):
         rebuilt = self.StructuralConstraint(7, "input_0_1_64")
         program = self.StructuralConstraint(8, "input_1_1_8")
         successors = [self.Successor([rebuilt, program])]
-        self.assertEqual(branch_fields(successors, 0, ["input_0", "input_1"], [{"constraints": [pin]}]),
+        self.assertEqual(branch_fields(successors, set(), ["input_0", "input_1"], [{"constraints": [pin]}]),
                          ["input_1"])
 
     def test_only_the_constraints_a_step_added_are_considered(self):
         old = self.Constraint("input_0")
         new = self.Constraint("input_1")
         successors = [self.Successor([old, new])]
-        self.assertEqual(branch_fields(successors, 1, ["input_0", "input_1"]), ["input_1"])
+        self.assertEqual(branch_fields(successors, {id(old)}, ["input_0", "input_1"]), ["input_1"])
 
 
 class SolveModelPinReportTests(unittest.TestCase):

@@ -232,9 +232,16 @@ def discover(case: Case, spec: dict, *, args=None, registers=None, stubs=()) -> 
             result["search"] = refined_search
             result["pins"] = pin_summary(refined_pins)
         elif bytes_regions or stub_regions:
-            # The coarse search only reached the goal by changing read-only data as well.
-            result["status"] = "no_solution"
-            result["detail"] = "决定目标的只读数据保持捕获值时无法到达目标，只改变可写输入不够。"
+            if refined_search["status"] == "no_solution":
+                # The refined search ran to completion and only the coarse search, which was
+                # free to change read-only data as well, reached the goal.
+                result["status"] = "no_solution"
+                result["detail"] = "决定目标的只读数据保持捕获值时无法到达目标，只改变可写输入不够。"
+            else:
+                # The refined search stopped early, so the goal may still be reachable with the
+                # read-only data as captured; keep the coarse evidence and say what is missing.
+                result["warning"] = (f"细化搜索以 {refined_search['status']} 结束，没有确认只读数据保持捕获值时"
+                                     "能否到达目标；字段与候选来自粗搜索。")
     for item in ranges:
         if item["kind"] == "stub_input":
             result["fields"].append({"source": item["source"], "offset": item["offset"],

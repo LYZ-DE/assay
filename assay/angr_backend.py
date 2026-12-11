@@ -117,6 +117,17 @@ def _within(expression, ranges):
     return parts[0] if len(parts) == 1 else claripy.Or(*parts)
 
 
+def _added(state, constraint):
+    """Return the constraints a solver add produced.
+
+    The solver groups constraints by variable, so a new one is not appended at the end of the
+    flat list. The objects that were not in the solver before are the ones just added.
+    """
+    before = {id(item) for item in state.solver.constraints}
+    state.solver.add(constraint)
+    return [item for item in state.solver.constraints if id(item) not in before]
+
+
 def _pin_expression(state, expression, ranges, pins, kind, preferred=None):
     """Replace a symbolic address, size or jump target with one satisfying value.
 
@@ -134,14 +145,12 @@ def _pin_expression(state, expression, ranges, pins, kind, preferred=None):
             continue
         restriction = _within(expression, candidate_ranges)
         if state.solver.satisfiable(extra_constraints=[restriction]):
-            state.solver.add(restriction)
-            added.append(state.solver.constraints[-1])
+            added.extend(_added(state, restriction))
             break
     candidates = state.solver.eval_upto(expression, PIN_CANDIDATES)
     concrete = next((item for item in candidates
                      if any(start <= item < end for start, end in ranges)), candidates[0])
-    state.solver.add(expression == concrete)
-    added.append(state.solver.constraints[-1])
+    added.extend(_added(state, expression == concrete))
     pins.append({"kind": kind, "value": hex(concrete),
                  "mapped": any(start <= concrete < end for start, end in ranges),
                  "pc": _pin_pc(state), "constraints": added})
@@ -315,7 +324,7 @@ def run(case: Case, args: list[int | str] | None = None, *, instructions: int = 
         if invalid := set(tracked) - set(names):
             raise ValueError(f"Unknown angr trace register: {sorted(invalid)[0]}")
 
-    configured = parse_stubs(list(stubs))
+    configured = parse_stubs(list(stubs or ()))
     project, state, code, stack_start, return_pc, names = prepare_state(case, args, registers)
     direct, hooked, missing = prepare_angr_stubs(project, case, configured)
     table, _, imports = bind_stubs(case, direct)

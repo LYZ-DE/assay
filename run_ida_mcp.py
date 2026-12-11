@@ -12,6 +12,8 @@ from ida_mcp.mcp import execute_python, serve_stdio, tool
 from assay.analysis_request import load_request
 from assay.angr_runner import invoke_integer_goal
 from assay.case import portable_data_dir
+from assay.model_solver import (run_angr_case, run_angr_config, run_regression_case, run_regression_config,
+                                solve_path_config)
 from assay.run_config import describe_config
 from assay.trace_compare import TraceCompareContinuation, compare_traces
 from assay.trace_query import list_comparisons, query_trace
@@ -387,7 +389,12 @@ async def assay_verify(expect: str,
 
         config = with_syscalls(with_stubs(await asyncio.to_thread(load_config, config_id), stubs), syscalls)
         return await asyncio.to_thread(verify_fixed_input, config, **options)
-    return await _invoke("verify", instance_id, session_id=session_id, stubs=stubs, syscalls=syscalls, **options)
+    from assay.run_config import parse_config, with_stubs, with_syscalls
+    from assay.verification import verify_fixed_input
+
+    document = await _invoke("session_config", instance_id, session_id=session_id)
+    config = with_syscalls(with_stubs(parse_config(document), stubs), syscalls)
+    return await asyncio.to_thread(verify_fixed_input, config, **options)
 
 
 @tool(title="Verify a batch of fixed function inputs")
@@ -415,8 +422,12 @@ async def assay_verify_batch(cases: list[VerificationCase], session_id: str | No
 
         config = with_syscalls(with_stubs(await asyncio.to_thread(load_config, config_id), stubs), syscalls)
         return await asyncio.to_thread(verify_batch, config, cases, **limits)
-    return await _invoke("verify_batch", instance_id, session_id=session_id, cases=cases, stubs=stubs,
-                         syscalls=syscalls, **limits)
+    from assay.run_config import parse_config, with_stubs, with_syscalls
+    from assay.verification import verify_batch
+
+    document = await _invoke("session_config", instance_id, session_id=session_id)
+    config = with_syscalls(with_stubs(parse_config(document), stubs), syscalls)
+    return await asyncio.to_thread(verify_batch, config, cases, **limits)
 
 @tool(title="Include the last IDA function target and replay the original inputs")
 async def assay_include_target(session_id: str, instance_id: str | None = None,
@@ -542,10 +553,16 @@ async def assay_angr(address: str | None = None, end: str | None = None,
     args accepts integer arguments as decimal or hex strings, including arguments passed on the synthetic stack.
     Pass register_trace=[] to include a trace of default integer registers or pass specific names.
     See stop for the outcome and relevant instruction. Each call starts a fresh concrete execution.
+    The capture happens in IDA and the run itself in the server process, so IDA stays responsive.
     """
-    return await _invoke("run_angr", instance_id, address=address, end=end, args=args,
-                         instructions=instructions, timeout_ms=timeout_ms, register_trace=register_trace,
-                         trace_limit=trace_limit, registers=registers, stubs=stubs, config_id=config_id)
+    options = dict(args=args, instructions=instructions, timeout_ms=timeout_ms,
+                   register_trace=register_trace, trace_limit=trace_limit, registers=registers, stubs=stubs)
+    if config_id is not None:
+        if address is not None or end is not None:
+            raise ValueError("运行配置已经指定目标，请省略 address 和 end。")
+        return await asyncio.to_thread(run_angr_config, config_id, **options)
+    captured = await _invoke("capture_target", instance_id, address=address, end=end)
+    return await asyncio.to_thread(run_angr_case, captured["case"], **options)
 
 
 @tool(title="Solve inputs reaching an IDA address and replay the candidate")
@@ -565,7 +582,7 @@ async def assay_solve_path(config_id: str, spec: dict[str, Any],
     the search pins it to one mapped address and continues; pins lists those choices, and
     they do not count as field influence.
     """
-    return await _invoke("solve_path", instance_id, config_id=config_id, spec=spec, stubs=stubs)
+    return await asyncio.to_thread(solve_path_config, config_id, spec, stubs)
 
 
 @tool(title="Write evidence into the IDB as comments")
@@ -744,11 +761,14 @@ async def assay_regression(tests: list[RegressionTest], address: str | None = No
     Use config_id for a saved function and its initial buffers and registers. Omit address and end
     with config_id. Omitting a test's args inherits the saved arguments. Passing [] overrides them.
     """
-    if config_id is not None and (address is not None or end is not None):
-        raise ValueError("A saved configuration fixes the target. Omit address and end.")
-    config_options = {"config_id": config_id} if config_id is not None else {}
-    return await _invoke("run_regression", instance_id, suite={"version": 1, "tests": tests},
-                         address=address, end=end, instructions=instructions, timeout_ms=timeout_ms, **config_options)
+    suite = {"version": 1, "tests": tests}
+    limits = {"instructions": instructions, "timeout_ms": timeout_ms}
+    if config_id is not None:
+        if address is not None or end is not None:
+            raise ValueError("A saved configuration fixes the target. Omit address and end.")
+        return await asyncio.to_thread(run_regression_config, config_id, suite, **limits)
+    captured = await _invoke("capture_target", instance_id, address=address, end=end)
+    return await asyncio.to_thread(run_regression_case, captured["case"], suite, **limits)
 
 
 @tool(title="Inspect or reset Unicorn session state")

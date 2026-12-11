@@ -66,6 +66,17 @@ MEMCMP_CASE = Case("x86_64", "win64", MEMCMP_ENTRY, MEMCMP_ENTRY + len(MEMCMP_CO
 MEMCMP_REQUESTS = [{"name": "memcmp", "behavior": "memcmp"}]
 
 
+INFLUENCE_ENTRY = 0x1000
+# movzx eax, byte [rcx] ; cmp al, 0x41 ; jne fail ; mov eax, 1 ; ret ; fail: mov eax, 2 ; ret
+# Only the first declared field is read; the second one must stay out of the influence report.
+INFLUENCE_CODE = bytes.fromhex("0fb601" "3c41" "7506" "b801000000" "c3" "b802000000" "c3")
+INFLUENCE_GOAL = INFLUENCE_ENTRY + 7
+INFLUENCE_CASE = Case("x86_64", "win64", INFLUENCE_ENTRY, INFLUENCE_ENTRY + len(INFLUENCE_CODE),
+                      (Span(INFLUENCE_ENTRY, INFLUENCE_CODE, "code"),
+                       Span(0x3000, bytes(8), "buffer"), Span(0x4000, bytes(8), "buffer")),
+                      "influence_fixture")
+
+
 def _angr_runtime_available():
     try:
         from assay.angr_runner import command
@@ -152,6 +163,32 @@ class MemoryStubConventionTests(unittest.TestCase):
 
     def test_an_explicit_angr_memcmp_reads_the_win64_argument_registers(self):
         self._assert_the_key_was_found(self._discover([{"name": "memcmp", "behavior": "angr"}]))
+
+
+@unittest.skipUnless(importlib.util.find_spec("angr"), "需要 angr 运行时")
+class InfluenceDiagnosticsTests(unittest.TestCase):
+    def test_only_the_field_a_branch_reads_is_reported_as_influencing(self):
+        from assay.path_solver import solve
+
+        result = solve(INFLUENCE_CASE, {"find": hex(INFLUENCE_GOAL), "avoid": [],
+                                        "inputs": [{"name": "a", "address": hex(0x3000), "type": "u8"},
+                                                   {"name": "b", "address": hex(0x4000), "type": "u8"}],
+                                        "instructions": 200, "timeout_ms": 20000},
+                      registers={"rcx": 0x3000})
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["diagnostics"]["fields"],
+                         [{"name": "input_0", "branches": [hex(INFLUENCE_ENTRY + 5)]},
+                          {"name": "input_1", "branches": []}])
+        self.assertEqual(result["diagnostics"]["unused_fields"], ["input_1"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("angr"), "需要 angr 运行时")
+class ConcreteRunTests(unittest.TestCase):
+    def test_a_concrete_run_accepts_no_stubs(self):
+        from assay.angr_backend import run
+
+        result = run(INFLUENCE_CASE, registers={"rcx": 0x3000}, instructions=64, timeout_ms=5000, stubs=None)
+        self.assertEqual(result["reason"], "returned")
 
 
 @unittest.skipUnless(importlib.util.find_spec("unicorn") and _angr_runtime_available(),
