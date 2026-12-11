@@ -1,0 +1,2 @@
+# Keep line endings normalized in the repository; each checkout uses its native form.
+* text=auto
