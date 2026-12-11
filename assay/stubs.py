@@ -8,6 +8,7 @@ report the resolved import name.
 
 from dataclasses import dataclass, field
 
+from .abi import arm64_branch, argument_locations, pointer_slot
 from .case import Case, number
 
 
@@ -54,6 +55,8 @@ class Imports:
 
     got: dict[int, str] = field(default_factory=dict)
     plt: dict[int, str] = field(default_factory=dict)
+    # Call instructions that transfer through a named slot, kept for reporting only.
+    calls: dict[int, str] = field(default_factory=dict)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -164,13 +167,14 @@ class StubState:
 class StubContext:
     """The guest state a behavior may read and write."""
 
-    def __init__(self, stub: Stub, args: tuple[int, ...], read, write, state: StubState):
+    def __init__(self, stub: Stub, args: tuple[int, ...], read, write, state: StubState, width: int = 8):
         self.stub = stub
         self.args = args
         self._read = read
         self._write = write
         self.state = state
         self.params = stub.params
+        self.width = width  # the pointer width of the guest, for values a stub writes back
 
     def arg(self, index: int) -> int:
         return self.args[index] if index < len(self.args) else 0
@@ -245,6 +249,12 @@ def _printf(context: StubContext) -> int:
     return len(text.encode("utf-8"))
 
 
+def _fprintf(context: StubContext) -> int:
+    text = context.string(context.arg(1)).decode("utf-8", "replace")
+    context.state.write_output(text)
+    return len(text.encode("utf-8"))
+
+
 def _strlen(context: StubContext) -> int:
     return len(context.string(context.arg(0)))
 
@@ -274,17 +284,21 @@ def _strcspn(context: StubContext) -> int:
 
 
 def _strtol(context: StubContext) -> int:
-    text = context.string(context.arg(0)).decode("ascii", "replace").strip()
-    base = context.arg(2) or 10
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"[:base]
-    sign, body = 1, text
-    if body[:1] in "+-":
+    text = context.string(context.arg(0)).decode("ascii", "replace")
+    body = text.lstrip()
+    base = context.arg(2)
+    sign = 1
+    if body[:1] in ("+", "-"):
         sign = -1 if body[0] == "-" else 1
         body = body[1:]
-    if base in (0, 16) and body[:2].lower() == "0x":
+    # A 0x prefix only counts when a hexadecimal digit follows it; a lone 0 is octal.
+    prefixed = (base in (0, 16) and len(body) > 2 and body[:2].lower() == "0x"
+                and body[2] in "0123456789abcdefABCDEF")
+    if prefixed:
         body, base = body[2:], 16
     elif base == 0:
         base = 8 if body[:1] == "0" else 10
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"[:base]
     value, consumed = 0, 0
     for character in body.lower():
         if character not in digits:
@@ -292,7 +306,9 @@ def _strtol(context: StubContext) -> int:
         value, consumed = value * base + digits.index(character), consumed + 1
     end = context.arg(1)
     if end:
-        context.write(end, (context.arg(0) + (len(text) - len(text.lstrip())) + consumed).to_bytes(8, "little"))
+        # The leading whitespace, the sign and the prefix are consumed along with the digits.
+        offset = len(text) - len(body) + consumed
+        context.write(end, (context.arg(0) + offset).to_bytes(context.width, "little"))
     return sign * value
 
 
@@ -324,6 +340,7 @@ BEHAVIORS = {
     "fflush": (1, _fflush),
     "puts": (1, _puts),
     "printf": (1, _printf),
+    "fprintf": (2, _fprintf),
     "strlen": (1, _strlen),
     "memcmp": (3, _memcmp),
     "strstr": (2, _strstr),
@@ -350,6 +367,7 @@ BEHAVIOR_DOCS = {
     "fflush": {"args": 1, "summary": "返回 0", "params": {}},
     "puts": {"args": 1, "summary": "把文本记入 stub_output 并返回长度加一", "params": {}},
     "printf": {"args": 1, "summary": "把格式串记入 stub_output 并返回长度", "params": {}},
+    "fprintf": {"args": 2, "summary": "把第二个参数（格式串）记入 stub_output 并返回长度", "params": {}},
     "strlen": {"args": 1, "summary": "按客体内存计算字符串长度", "params": {}},
     "memcmp": {"args": 3, "summary": "按客体内存比较字节，返回 -1、0 或 1", "params": {}},
     "strstr": {"args": 2, "summary": "返回子串地址，未找到返回 0", "params": {}},
@@ -491,11 +509,27 @@ def _symbolic_input_behavior(state, stub: Stub, args: list[int], symbolic: Symbo
     return length // size
 
 
+def state_arguments(state, case: Case, arity: int) -> tuple[list[int], list[int]]:
+    """Read the integer ABI arguments of a call from an angr state, and the symbolic ones."""
+    width = _WIDTHS[case.arch]
+    endness = state.arch.memory_endness
+    sp = state.solver.eval(getattr(state.regs, _STACK_REGISTERS[case.arch]))
+    args, symbolic = [], []
+    for index, location in enumerate(argument_locations(case.arch, case.abi, arity)):
+        if isinstance(location, str):
+            expression = getattr(state.regs, location)
+        else:
+            expression = state.memory.load(sp + location, width, endness=endness, inspect=False,
+                                           disable_actions=True)
+        if expression.symbolic:
+            symbolic.append(index)
+        args.append(state.solver.eval(expression))
+    return args, symbolic
+
+
 def apply_stub_state(state, case, stub: Stub, stub_state: StubState, address: int,
                       symbolic_inputs=None):
     """Model one external call on an angr state and return to its caller."""
-    from .abi import argument_locations
-
     arity, behavior = BEHAVIORS[stub.behavior]
     width = _WIDTHS[case.arch]
     endness = state.arch.memory_endness
@@ -514,21 +548,11 @@ def apply_stub_state(state, case, stub: Stub, stub_state: StubState, address: in
     def write(where, data):
         state.memory.store(where, data, inspect=False, disable_actions=True)
 
-    args = []
-    symbolic = []
-    for index, location in enumerate(argument_locations(case.arch, case.abi, arity)):
-        if isinstance(location, str):
-            expression = getattr(state.regs, location)
-        else:
-            expression = state.memory.load(sp + location, width, endness=endness, inspect=False,
-                                           disable_actions=True)
-        if expression.symbolic:
-            symbolic.append(index)
-        args.append(state.solver.eval(expression))
+    args, symbolic = state_arguments(state, case, arity)
     if symbolic_inputs is not None and stub.behavior in ("fopen", "fgets", "fread"):
         value = _symbolic_input_behavior(state, stub, args, symbolic_inputs, case) & ((1 << (width * 8)) - 1)
     else:
-        value = behavior(StubContext(stub, tuple(args), read, write, stub_state)) & ((1 << (width * 8)) - 1)
+        value = behavior(StubContext(stub, tuple(args), read, write, stub_state, width)) & ((1 << (width * 8)) - 1)
     state.registers.store(_RETURN_REGISTERS[case.arch], value, inspect=False, disable_actions=True)
     if case.arch != "arm64":
         state.registers.store(sp_name, sp + width, inspect=False, disable_actions=True)
@@ -549,7 +573,7 @@ IMPORT_ALIASES = {
     "fclose": "fclose",
     "fflush": "fflush",
     "puts": "puts",
-    "printf": "printf", "fprintf": "printf",
+    "printf": "printf", "fprintf": "fprintf",
     "strlen": "strlen",
     "memcmp": "memcmp",
     "strstr": "strstr",
@@ -723,10 +747,6 @@ def _u64(data: bytes, offset: int) -> int:
     return int.from_bytes(data[offset:offset + 8], "little")
 
 
-def _i32(data: bytes, offset: int) -> int:
-    return int.from_bytes(data[offset:offset + 4], "little", signed=True)
-
-
 def _c_string(read, address: int) -> str:
     data = bytearray()
     while len(data) < MAX_STRING:
@@ -847,25 +867,59 @@ def resolve_imports(case: Case) -> Imports:
 
 
 def _imports_from_slots(case: Case, got: dict[int, str]) -> Imports:
-    """Map indirect jumps and calls in captured code to the import slots they use."""
+    """Map the jumps and calls in captured code to the import slots they use.
+
+    A jump through a slot (`jmp [mem]`, `br xN`) binds where it stands, because the caller has
+    already placed the return address. A call through a slot (`call [mem]`, `blr xN`) binds at
+    the address the slot holds: the stub models the callee, and only there is the return address
+    of that call in place. Such a call instruction is recorded by name for reporting only.
+    """
     plt: dict[int, str] = {}
+    calls: dict[int, str] = {}
+    read = _image_reader(case)
+    width = _WIDTHS[case.arch]
+    arm64 = case.arch == "arm64"
+
+    def bind_callee(slot: int, name: str) -> None:
+        target = read(slot, width)
+        if target is not None:
+            plt[int.from_bytes(target, "little")] = name
+
     for span in case.spans:
         if span.kind != "code":
             continue
         data, start = span.data, span.start
         index = 0
-        while index + 6 <= len(data):
-            prefix = 1 if data[index] == 0xF2 and data[index + 1] == 0xFF else 0
-            opcode = data[index + prefix]
-            if opcode == 0xFF and data[index + prefix + 1] in (0x25, 0x15):
-                disp_at = index + prefix + 2
-                target = start + disp_at + 4 + _i32(data, disp_at)
-                name = got.get(target)
-                if name is not None:
-                    plt[start + index] = name
-                    if index >= 4 and data[index - 4:index] == b"\xf3\x0f\x1e\xfa":  # endbr64
-                        plt[start + index - 4] = name
-                index = disp_at + 4
-            else:
-                index += 1
-    return Imports(got=got, plt=plt)
+        while index + (4 if arm64 else 6) <= len(data):
+            first = index  # where the instruction, or the prefix before it, starts
+            at = first + (1 if not arm64 and data[first] == 0xF2 and data[first + 1] == 0xFF else 0)
+            transfer = pointer_slot(data, start, at, case.arch)
+            if transfer is None:
+                index = first + (4 if arm64 else 1)
+                continue
+            slot, length, register = transfer
+            index = at + length
+            name = got.get(slot)
+            if name is None:
+                continue
+            if register is None:
+                if data[at + 1] == 0x15:  # call [mem]
+                    calls[start + first] = name
+                    bind_callee(slot, name)
+                    continue
+                plt[start + first] = name  # jmp [mem]
+                if first >= 4 and data[first - 4:first] == b"\xf3\x0f\x1e\xfa":  # endbr64
+                    plt[start + first - 4] = name
+                continue
+            # The pointer is in a register, so the branch through it is where the call lands.
+            for offset in range(index, index + 8, 4):
+                branch = arm64_branch(data, offset)
+                if branch is None or branch[0] != register:
+                    continue
+                if branch[1]:  # blr xN
+                    calls[start + offset] = name
+                    bind_callee(slot, name)
+                else:  # br xN
+                    plt[start + offset] = name
+                break
+    return Imports(got=got, plt=plt, calls=calls)

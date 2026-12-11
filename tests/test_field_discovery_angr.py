@@ -66,6 +66,14 @@ MEMCMP_CASE = Case("x86_64", "win64", MEMCMP_ENTRY, MEMCMP_ENTRY + len(MEMCMP_CO
 MEMCMP_REQUESTS = [{"name": "memcmp", "behavior": "memcmp"}]
 
 
+SLOT_CALL_ENTRY, SLOT_CALL_SLOT, SLOT_CALL_TARGET = 0x1000, 0x2008, 0x5000
+# call [rip+0x1002] ; mov eax, 1 ; ret, with the slot at 0x2008 holding 0x5000
+SLOT_CALL_CODE = bytes.fromhex("ff1502100000" "b801000000" "c3")
+SLOT_CALL_CASE = Case("x86_64", "sysv64", SLOT_CALL_ENTRY, SLOT_CALL_ENTRY + len(SLOT_CALL_CODE),
+                      (Span(SLOT_CALL_ENTRY, SLOT_CALL_CODE, "code"),
+                       Span(0x2000, bytes(8) + SLOT_CALL_TARGET.to_bytes(8, "little"), "data")),
+                      "slot_call_fixture", imports={SLOT_CALL_SLOT: "fgets"})
+
 INFLUENCE_ENTRY = 0x1000
 # movzx eax, byte [rcx] ; cmp al, 0x41 ; jne fail ; mov eax, 1 ; ret ; fail: mov eax, 2 ; ret
 # Only the first declared field is read; the second one must stay out of the influence report.
@@ -189,6 +197,39 @@ class ConcreteRunTests(unittest.TestCase):
 
         result = run(INFLUENCE_CASE, registers={"rcx": 0x3000}, instructions=64, timeout_ms=5000, stubs=None)
         self.assertEqual(result["reason"], "returned")
+
+    def test_a_concrete_run_applies_an_angr_procedure_stub(self):
+        from assay.angr_backend import run
+
+        result = run(MEMCMP_CASE, instructions=64, timeout_ms=5000, stubs=[{"name": "memcmp", "behavior": "angr"}])
+        self.assertEqual(result["reason"], "returned")
+        # The two buffers differ, so the model reports a mismatch and the code takes the failure path.
+        self.assertEqual(result["return_value"], "0x2")
+        self.assertEqual(result["angr_procedures"], [{"address": hex(MEMCMP_STUB), "name": "memcmp"}])
+        self.assertEqual(len(result["stubs"]), 1)
+        call = result["stubs"][0]
+        self.assertEqual((call["address"], call["name"], call["behavior"]),
+                         (hex(MEMCMP_STUB), "memcmp", "angr"))
+        self.assertEqual(call["args"], [hex(MEMCMP_INPUT), hex(MEMCMP_KEY), "0x8"])
+        self.assertTrue(call["return"].startswith("0x"), call)
+
+    def test_a_concrete_run_models_a_call_through_a_named_slot(self):
+        from assay.angr_backend import run
+
+        result = run(SLOT_CALL_CASE, instructions=64, timeout_ms=5000,
+                     stubs=[{"name": "fgets", "behavior": "return", "return_value": "0x2a"}])
+        self.assertEqual(result["reason"], "returned")
+        # The stub models the callee, so the code after the call still runs.
+        self.assertEqual(result["return_value"], "0x1")
+        self.assertEqual(result["stubs"], [{"address": hex(SLOT_CALL_TARGET), "name": "fgets",
+                                            "behavior": "return", "args": [], "return": "0x2a"}])
+
+    def test_an_unconfigured_call_through_a_slot_reports_the_import(self):
+        from assay.angr_backend import run
+
+        result = run(SLOT_CALL_CASE, instructions=64, timeout_ms=5000)
+        self.assertEqual(result["reason"], "outside_code")
+        self.assertEqual(result["stop"]["import"], "fgets")
 
 
 @unittest.skipUnless(importlib.util.find_spec("unicorn") and _angr_runtime_available(),

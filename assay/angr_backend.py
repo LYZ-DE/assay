@@ -307,7 +307,8 @@ def run(case: Case, args: list[int | str] | None = None, *, instructions: int = 
     except ImportError as error:
         raise RuntimeError("Install angr in the Assay angr runtime to use this backend") from error
 
-    from .stubs import apply_stub_state, bind_stubs, new_stub_state, parse_stubs, prepare_angr_stubs
+    from .stubs import (apply_stub_state, bind_stubs, new_stub_state, parse_stubs, prepare_angr_stubs,
+                        state_arguments)
 
     if (case.arch, case.abi) not in CALL_CONVENTIONS:
         raise ValueError(f"Unsupported architecture or ABI: {case.arch}/{case.abi}")
@@ -328,6 +329,7 @@ def run(case: Case, args: list[int | str] | None = None, *, instructions: int = 
     project, state, code, stack_start, return_pc, names = prepare_state(case, args, registers)
     direct, hooked, missing = prepare_angr_stubs(project, case, configured)
     table, _, imports = bind_stubs(case, direct)
+    hooked_names = {int(item["address"], 16): item["name"] for item in hooked}
     stub_state = new_stub_state(direct)
     initial = _registers(state, names)
     rows = deque(maxlen=trace_limit)
@@ -354,10 +356,52 @@ def run(case: Case, args: list[int | str] | None = None, *, instructions: int = 
         if pc == return_pc or pc == case.end:
             reason = "returned" if pc == return_pc else "range_end"
             break
+        if project.is_hooked(pc):
+            # An angr procedure model stands in for the code here, so angr has to step it.
+            if executed == instructions or monotonic() >= deadline:
+                reason = "instruction_limit" if executed == instructions else "timeout"
+                break
+            procedure = project.hooked_by(pc)
+            prototype = getattr(procedure, "prototype", None)
+            try:
+                args, _ = state_arguments(state, case, len(getattr(prototype, "args", ()) or ()))
+            except Exception:  # noqa: BLE001 - the record must not stop a step that works
+                args = []
+            before = _registers(state, tracked) if register_trace is not None else {}
+            status = "completed"
+            executed += 1
+            last_dispatched_pc = pc
+            try:
+                successors = project.factory.successors(state)
+                if len(successors.flat_successors) != 1 or successors.unconstrained_successors:
+                    reason, detail = "symbolic_state", {"pc": hex(pc), "description": "No unique concrete successor"}
+                    status = "unconfirmed"
+                else:
+                    state = successors.flat_successors[0]
+            except _StateStop as error:
+                reason, detail = error.reason, {**error.detail, "pc": hex(pc)}
+                state = error.state
+                status = "partial"
+            except (angr.errors.SimError, angr.errors.AngrError) as error:
+                reason, detail = "engine_error", {"pc": hex(pc), "error": str(error)}
+                status = "unconfirmed"
+            if register_trace is not None:
+                after = _registers(state, tracked)
+                rows.append({"address": hex(pc), "size": 0, "next_pc": hex(state.addr), "status": status,
+                             "changes": {name: {"before": before[name], "after": after[name]}
+                                         for name in tracked if before[name] != after[name]}})
+            if status != "completed":
+                break
+            stub_calls.append({"address": hex(pc), "name": hooked_names.get(pc, ""), "behavior": "angr",
+                               "args": [hex(item) for item in args],
+                               "return": _registers(state, [return_register])[return_register]})
+            continue
         end = next((end for start, end in code if start <= pc < end), None)
         if end is None:
             reason, detail = "outside_code", {"address": hex(pc)}
             name = imports.name_for(last_dispatched_pc) if last_dispatched_pc is not None else None
+            if name is None and last_dispatched_pc is not None:
+                name = imports.calls.get(last_dispatched_pc)
             if name:
                 detail["import"] = name
             break

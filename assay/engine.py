@@ -330,7 +330,7 @@ class Session:
             else:
                 return_address = int.from_bytes(self.uc.mem_read(sp, width), "little")
             args = self._stub_arguments(arity)
-            value = behavior(StubContext(stub, args, self.read, self.write, self.stub_state))
+            value = behavior(StubContext(stub, args, self.read, self.write, self.stub_state, width))
         except (StubError, ValueError, OSError, uc.UcError) as error:
             self._stop("stub_error", address=hex(address), name=stub.name, error=str(error))
             return

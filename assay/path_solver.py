@@ -190,6 +190,8 @@ def _walk(project, initial, case, code, return_pc, spec, stubs=None, stub_state=
         if end is None:
             entry = dict(reason="outside_code", pc=hex(pc))
             name = imports.name_for(previous_pc) if imports is not None and previous_pc is not None else None
+            if name is None and imports is not None and previous_pc is not None:
+                name = imports.calls.get(previous_pc)
             if name:
                 entry["import"] = name
             blocked.append(entry)

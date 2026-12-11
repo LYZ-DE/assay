@@ -11,6 +11,7 @@ import ida_kernwin
 import ida_segment
 import idautils
 
+from .abi import arm64_branch, call_target, pointer_slot
 from .case import MAX_IMAGE, MAX_SPANS, Case, Span, case_path
 
 
@@ -45,7 +46,7 @@ def _image_bytes(start: int, size: int) -> bytes | None:
     return data
 
 
-def _import_names(spans: list[Span]) -> dict[int, str]:
+def _import_names(spans: list[Span], arch: str | None = None) -> dict[int, str]:
     """Name the import slots and thunks the captured code transfers through.
 
     A capture normally holds only the function's code, so the import tables of the image
@@ -55,51 +56,58 @@ def _import_names(spans: list[Span]) -> dict[int, str]:
     """
     import ida_name
 
+    arch = arch or _architecture()[0]
     names: dict[int, str] = {}
     for span in spans:
         if span.kind != "code":
             continue
         data, start = span.data, span.start
         index = 0
-        while index + 5 <= len(data):
-            if data[index] == 0xFF and data[index + 1] in (0x25, 0x15) and index + 6 <= len(data):
-                disp_at = index + 2
-                target = start + disp_at + 4 + int.from_bytes(data[disp_at:disp_at + 4], "little", signed=True)
+        while index + (4 if arch == "arm64" else 5) <= len(data):
+            transfer = pointer_slot(data, start, index, arch)
+            if transfer is not None:
+                slot, length, _ = transfer
+                name = _import_label(ida_name.get_name(slot))
+                if name and not _is_auto_label(name):
+                    names[slot] = name
+                index += length
+                continue
+            target = call_target(data, start, index, arch)
+            if target is None:
+                index += 4 if arch == "arm64" else 1
+                continue
+            function = ida_funcs.get_func(target)
+            if function is not None and function.flags & ida_funcs.FUNC_THUNK:
                 name = _import_label(ida_name.get_name(target))
-                if name and not _is_data_label(name):
-                    names[target] = name
-                index = disp_at + 4
-            elif data[index] == 0xE8:
-                target = start + index + 5 + int.from_bytes(data[index + 1:index + 5], "little", signed=True)
-                function = ida_funcs.get_func(target)
-                if function is not None and function.flags & ida_funcs.FUNC_THUNK:
-                    name = _import_label(ida_name.get_name(target))
-                else:
-                    name = _pointer_thunk_name(target)
-                if name:
-                    names[target] = name
-                index += 5
             else:
-                index += 1
+                name = _pointer_thunk_name(target, arch)
+            if name:
+                names[target] = name
+            index += 4 if arch == "arm64" else 5
     return names
 
 
-def _pointer_thunk_name(address: int) -> str:
+def _pointer_thunk_name(address: int, arch: str) -> str:
     """Name a call target that jumps through a pointer when IDA defines no function there."""
     import ida_name
 
     if ida_funcs.get_func(address) is not None:
         return ""
-    data = _image_bytes(address, 6)
-    if data is None or data[0] != 0xFF or data[1] not in (0x25, 0x15):
+    data = _image_bytes(address, 12 if arch == "arm64" else 6)
+    transfer = None if data is None else pointer_slot(data, address, 0, arch)
+    branch = None if data is None or arch != "arm64" else arm64_branch(data, 8)
+    if transfer is None or (arch == "arm64" and (branch is None or branch[0] != transfer[2])):
         return ""
     name = _import_label(ida_name.get_name(address))
-    return "" if _is_data_label(name) else name
+    if not name or _is_auto_label(name):
+        # A stripped thunk carries an auto-generated label, but the slot it reads is named.
+        name = _import_label(ida_name.get_name(transfer[0]))
+    return "" if _is_auto_label(name) else name
 
 
-def _is_data_label(name: str) -> bool:
-    """Whether a name is an auto-generated label for a data slot rather than an import."""
-    return name.startswith(("off_", "unk_", "byte_", "word_", "dword_", "qword_", "flt_", "dbl_"))
+def _is_auto_label(name: str) -> bool:
+    """Whether a name is an auto-generated label for a data slot or undefined code, not an import."""
+    return name.startswith(("off_", "unk_", "byte_", "word_", "dword_", "qword_", "flt_", "dbl_", "loc_"))
 
 
 def _import_label(name: str | None) -> str:
@@ -147,7 +155,7 @@ def capture(ea: int, selection: tuple[int, int] | None = None) -> Case:
 
     _append_direct_data(spans, intervals)
     return Case(arch, abi, start, end, tuple(spans), name, selection=bool(selection),
-                imports=_import_names(spans))
+                imports=_import_names(spans, arch))
 
 
 def function_flowchart(case: Case) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -292,7 +300,7 @@ def include_target(case: Case, address: int) -> Case:
     if len(spans) > MAX_SPANS or sum(len(span.data) for span in spans) > MAX_IMAGE:
         raise ValueError("加入目标后超出案例容量（1 MiB 或 512 个区间）。")
     _append_direct_data(spans, intervals)
-    return replace(case, spans=tuple(spans), imports={**case.imports, **_import_names(spans)})
+    return replace(case, spans=tuple(spans), imports={**case.imports, **_import_names(spans, case.arch)})
 
 
 def capture_current() -> Case:

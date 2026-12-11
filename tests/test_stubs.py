@@ -61,7 +61,7 @@ class StubParsingTests(unittest.TestCase):
 
 
 class BehaviorTests(unittest.TestCase):
-    def context(self, behavior, args, memory=None, params=None, state=None):
+    def context(self, behavior, args, memory=None, params=None, state=None, width=8):
         data = dict(memory or {})
 
         def read(address, size):
@@ -73,7 +73,7 @@ class BehaviorTests(unittest.TestCase):
                 data[address + offset] = byte
 
         stub = Stub("test", behavior, params=params or {})
-        return StubContext(stub, tuple(args), read, write, state or StubState()), data
+        return StubContext(stub, tuple(args), read, write, state or StubState(), width), data
 
     def test_string_and_memory_behaviors_read_guest_memory(self):
         context, _ = self.context("strlen", [0x1000], {0x1000: ord("a"), 0x1001: ord("b"), 0x1002: 0})
@@ -92,6 +92,32 @@ class BehaviorTests(unittest.TestCase):
                                                                      0x1002: ord("x"), 0x1003: 0})
         self.assertEqual(BEHAVIORS["strtol"][1](context), 42)
         self.assertEqual(int.from_bytes(bytes(data[0x2000 + offset] for offset in range(8)), "little"), 0x1002)
+
+    def test_strtol_honours_base_zero_and_leading_whitespace(self):
+        cases = [("  0x1f", 0, 31, 6), ("010", 0, 8, 3), ("0", 0, 0, 1), ("-42", 10, -42, 3),
+                 (" 0x", 0, 0, 2), ("0x10", 10, 0, 1), ("", 10, 0, 0)]
+        for text, base, value, consumed in cases:
+            with self.subTest(text=text, base=base):
+                memory = {0x1000 + index: byte for index, byte in enumerate(text.encode() + b"\0")}
+                context, data = self.context("strtol", [0x1000, 0x2000, base], memory)
+                self.assertEqual(BEHAVIORS["strtol"][1](context), value)
+                self.assertEqual(int.from_bytes(bytes(data[0x2000 + offset] for offset in range(8)), "little"),
+                                 0x1000 + consumed)
+
+    def test_strtol_writes_an_end_pointer_of_the_guest_width(self):
+        context, data = self.context("strtol", [0x1000, 0x2000, 10],
+                                     {0x1000: ord("7"), 0x1001: ord("7"), 0x1002: 0}, width=4)
+        self.assertEqual(BEHAVIORS["strtol"][1](context), 77)
+        self.assertEqual(bytes(data.get(0x2000 + offset, 0) for offset in range(5)), b"\x02\x10\x00\x00\x00")
+
+    def test_fprintf_reads_the_format_string_not_the_stream(self):
+        state = StubState()
+        context, _ = self.context("fprintf", [0x2, 0x1000], {0x1000: ord("o"), 0x1001: ord("k"), 0x1002: 0},
+                                  state=state)
+        self.assertEqual(BEHAVIORS["fprintf"][1](context), 2)
+        self.assertEqual(state.output, ["ok"])
+        self.assertEqual(behavior_for_import("fprintf"), "fprintf")
+        self.assertEqual(BEHAVIORS["fprintf"][0], 2)
 
     def test_ptrace_reports_no_tracer(self):
         context, _ = self.context("ptrace", [0, 0, 0, 0])
@@ -214,6 +240,59 @@ class StubBindingTests(unittest.TestCase):
         self.assertEqual(result["stub_warnings"], ["桩 fgets 使用 angr 过程模型，Unicorn 复跑不会应用它。"])
 
 
+def _slot_span(base, slot, value, width):
+    """A data span that holds one pointer slot at the given address."""
+    data = bytearray(slot - base + width)
+    data[slot - base:slot - base + width] = value.to_bytes(width, "little")
+    return Span(base, bytes(data), "data")
+
+
+class ImportSlotTests(unittest.TestCase):
+    """Where a stub binds, for the way each architecture reaches an import slot."""
+
+    def test_a_32_bit_jump_binds_at_the_instruction(self):
+        code = b"\xff\x25" + (0x404058).to_bytes(4, "little") + b"\x90" * 8  # jmp [0x404058]
+        case = Case("x86", "cdecl", 0x401000, 0x401000 + len(code), (Span(0x401000, code, "code"),), "x86",
+                    imports={0x404058: "fgets"})
+        imports = resolve_imports(case)
+        self.assertEqual((imports.got, imports.plt), ({0x404058: "fgets"}, {0x401000: "fgets"}))
+        table, _, _ = bind_stubs(case, parse_stubs([{"name": "fgets", "behavior": "return"}]))
+        self.assertEqual(sorted(table), [0x401000, 0x404058])
+
+    def test_a_call_through_a_slot_binds_at_the_address_the_slot_holds(self):
+        code = b"\xff\x15" + (0x2008 - (0x401000 + 6)).to_bytes(4, "little", signed=True) + b"\x90" * 8
+        spans = (Span(0x401000, code, "code"), _slot_span(0x2000, 0x2008, 0x5000, 8))
+        case = Case("x86_64", "sysv64", 0x401000, 0x401000 + len(code), spans, "x86_64",
+                    imports={0x2008: "fgets"})
+        imports = resolve_imports(case)
+        self.assertEqual(imports.plt, {0x5000: "fgets"})
+        self.assertEqual(imports.calls, {0x401000: "fgets"})
+        table, _, _ = bind_stubs(case, parse_stubs([{"name": "fgets", "behavior": "return"}]))
+        self.assertEqual(sorted(table), [0x2008, 0x5000])
+
+    def test_an_arm64_thunk_binds_at_the_branch_through_its_slot(self):
+        # adrp x16, 0x404000 ; ldr x16, [x16, #0x58] ; br x16
+        code = bytes.fromhex("100000f0" "102e40f9" "00021fd6") + bytes.fromhex("1f2003d5") * 4
+        case = Case("arm64", "aapcs64", 0x401000, 0x401000 + len(code), (Span(0x401000, code, "code"),), "arm64",
+                    imports={0x404058: "memcmp"})
+        imports = resolve_imports(case)
+        self.assertEqual((imports.got, imports.plt), ({0x404058: "memcmp"}, {0x401008: "memcmp"}))
+
+    def test_an_arm64_call_through_a_loaded_slot_binds_at_the_callee(self):
+        # adrp x8, 0x404000 ; ldr x8, [x8, #0x58] ; blr x8
+        code = bytes.fromhex("080000f0" "082d40f9" "00013fd6") + bytes.fromhex("1f2003d5") * 4
+        spans = (Span(0x401000, code, "code"), _slot_span(0x404050, 0x404058, 0x5000, 8))
+        case = Case("arm64", "aapcs64", 0x401000, 0x401000 + len(code), spans, "arm64",
+                    imports={0x404058: "memcmp"})
+        imports = resolve_imports(case)
+        self.assertEqual(imports.plt, {0x5000: "memcmp"})
+        self.assertEqual(imports.calls, {0x401008: "memcmp"})
+        # Without the slot in the image there is no callee address to bind; the name is still reported.
+        without = Case("arm64", "aapcs64", 0x401000, 0x401000 + len(code), (Span(0x401000, code, "code"),),
+                       "arm64", imports={0x404058: "memcmp"})
+        self.assertEqual((resolve_imports(without).plt, resolve_imports(without).calls), ({}, {0x401008: "memcmp"}))
+
+
 class EngineStubTests(unittest.TestCase):
     def test_explicit_address_stub_returns_to_the_caller(self):
         code = bytes.fromhex("e8fb3f0000" "83c001" "c3")  # call 0x5000 ; add eax,1 ; ret
@@ -236,6 +315,31 @@ class EngineStubTests(unittest.TestCase):
         result = Session(build_elf_image(), stubs=stubs).run(100, 250, 8)
         self.assertEqual((result["reason"], result["return_value"]), ("returned", "0x2b"))
         self.assertEqual(result["stubs"][0]["name"], "fgets")
+
+    def test_a_call_through_a_slot_returns_to_the_instruction_after_it(self):
+        # call [rip+0x1002] ; mov eax,1 ; ret, with the slot at 0x2008 holding 0x5000
+        code = bytes.fromhex("ff1502100000" "b801000000" "c3")
+        case = Case("x86_64", "sysv64", 0x1000, 0x1000 + len(code),
+                    (Span(0x1000, code, "code"), _slot_span(0x2000, 0x2008, 0x5000, 8)), "call_slot",
+                    imports={0x2008: "fgets"})
+        stubs = parse_stubs([{"name": "fgets", "behavior": "return", "return_value": "0x2a"}])
+        result = Session(case, stubs=stubs).run(100, 250, 8)
+        self.assertEqual((result["reason"], result["return_value"]), ("returned", "0x1"))
+        self.assertEqual(result["stubs"], [{"address": "0x5000", "name": "fgets", "behavior": "return",
+                                            "args": [], "return": "0x2a"}])
+
+    def test_an_arm64_call_through_a_slot_returns_to_the_instruction_after_it(self):
+        # stp x29, x30, [sp, #-16]! ; adrp x8, 0x2000 ; ldr x8, [x8, #8] ; blr x8 ; mov w0, #1 ;
+        # ldp x29, x30, [sp], #16 ; ret
+        code = bytes.fromhex("fd7bbfa9" "080000b0" "080540f9" "00013fd6" "20008052" "fd7bc1a8" "c0035fd6")
+        case = Case("arm64", "aapcs64", 0x1000, 0x1000 + len(code),
+                    (Span(0x1000, code, "code"), _slot_span(0x2000, 0x2008, 0x5000, 8)), "call_slot_arm",
+                    imports={0x2008: "memcmp"})
+        stubs = parse_stubs([{"name": "memcmp", "behavior": "return", "return_value": "0x2a"}])
+        result = Session(case, stubs=stubs).run(100, 250, 8)
+        self.assertEqual((result["reason"], result["return_value"]), ("returned", "0x1"))
+        self.assertEqual(result["stubs"], [{"address": "0x5000", "name": "memcmp", "behavior": "return",
+                                            "args": [], "return": "0x2a"}])
 
     def test_resolver_maps_got_slots_and_plt_entries(self):
         case = build_elf_image()

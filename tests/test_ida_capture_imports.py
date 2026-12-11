@@ -19,10 +19,39 @@ def _module(name, **attributes):
     return module
 
 
+def _words(*values):
+    return b"".join(value.to_bytes(4, "little") for value in values)
+
+
+def _adrp(register, pc, target):
+    """The ADRP that adds the page of target to the page of pc."""
+    pages = (target >> 12) - (pc >> 12)
+    return (1 << 31) | ((pages & 3) << 29) | (0x10 << 24) | (((pages >> 2) & 0x7FFFF) << 5) | register
+
+
+def _ldr(register, base, offset):
+    """The 64-bit LDR that reads [base + offset] into register."""
+    return 0xF9400000 | ((offset // 8) << 10) | (base << 5) | register
+
+
+def _branch(register, link=False):
+    return (0xD63F0000 if link else 0xD61F0000) | (register << 5)
+
+
+def _bl(pc, target):
+    return 0x94000000 | ((target - pc) // 4 & 0x3FFFFFF)
+
+
+def _arm64_thunk(address, slot):
+    """The three instructions of a PLT entry that jumps through a GOT slot."""
+    return _words(_adrp(16, address, slot), _ldr(16, 16, slot & 0xFFF), _branch(16))
+
+
 class FakeIda:
     """A database with one call site, a pointer thunk, an IDA thunk and plain code."""
 
-    def __init__(self):
+    def __init__(self, arch="x86_64"):
+        self.arch = arch
         self.call = b"\xe8" + (PLT - (CODE_START + 5)).to_bytes(4, "little", signed=True)
         self.code = self.call + b"\x90" * 16
         self.memory = {
@@ -43,9 +72,11 @@ class FakeIda:
             "ida_dbg": _module("ida_dbg", is_debugger_on=lambda: True),
             "ida_funcs": _module("ida_funcs", get_func=lambda ea: self.functions.get(ea), FUNC_THUNK=1,
                                  get_func_start=lambda ea: ea, get_func_name=lambda ea: "fixture"),
-            "ida_ida": _module("ida_ida", inf_get_procname=lambda: "metapc", inf_is_64bit=lambda: True,
-                               inf_is_32bit_exactly=lambda: False, inf_get_filetype=lambda: 0x200,
-                               inf_is_be=lambda: False, f_PE=0x100),
+            "ida_ida": _module("ida_ida",
+                               inf_get_procname=lambda: "arm" if self.arch == "arm64" else "metapc",
+                               inf_is_64bit=lambda: self.arch != "x86",
+                               inf_is_32bit_exactly=lambda: self.arch == "x86",
+                               inf_get_filetype=lambda: 0x200, inf_is_be=lambda: False, f_PE=0x100),
             "ida_idaapi": _module("ida_idaapi", BADADDR=0xFFFFFFFFFFFFFFFF),
             "ida_kernwin": _module("ida_kernwin"),
             "ida_segment": _module("ida_segment", getseg=lambda ea: None, SEGPERM_WRITE=2, SEGPERM_EXEC=1),
@@ -127,6 +158,45 @@ class ImportNameTests(unittest.TestCase):
         fake.names[PLT] = ".fopen@GLIBC_2.2.5"
         names = self._names(fake, fake.code)
         self.assertEqual(names.get(PLT), "fopen")
+
+    def test_a_32_bit_jump_reads_its_slot_directly(self):
+        fake = FakeIda("x86")
+        fake.names[0x404058] = "__imp_fopen"
+        jump = b"\xff\x25" + (0x404058).to_bytes(4, "little")
+        self.assertEqual(self._names(fake, jump + b"\x90" * 16), {0x404058: "fopen"})
+        # The same bytes are relative to the next instruction in 64-bit code, so they name nothing.
+        self.assertEqual(self._names(FakeIda(), jump + b"\x90" * 16), {})
+
+    def test_an_arm64_pointer_thunk_without_an_ida_function_is_named(self):
+        fake = FakeIda("arm64")
+        fake.memory[PLT] = _arm64_thunk(PLT, 0x404058)
+        names = self._names(fake, _words(_bl(CODE_START, PLT)) + _words(0xD503201F) * 4)
+        self.assertEqual(names, {PLT: "fopen"})
+
+    def test_an_arm64_thunk_with_an_auto_label_is_named_after_its_slot(self):
+        fake = FakeIda("arm64")
+        fake.memory[PLT] = _arm64_thunk(PLT, 0x404058)
+        fake.names[PLT] = "loc_4010E0"
+        fake.names[0x404058] = "__imp_fopen"
+        names = self._names(fake, _words(_bl(CODE_START, PLT)) + _words(0xD503201F) * 4)
+        self.assertEqual(names, {PLT: "fopen"})
+
+    def test_an_arm64_thunk_that_does_not_branch_through_its_slot_is_not_named(self):
+        fake = FakeIda("arm64")
+        fake.memory[PLT] = _words(_adrp(16, PLT, 0x404058), _ldr(16, 16, 0x58), _branch(17))
+        names = self._names(fake, _words(_bl(CODE_START, PLT)) + _words(0xD503201F) * 4)
+        self.assertEqual(names, {})
+
+    def test_an_arm64_load_of_a_named_slot_is_recorded(self):
+        fake = FakeIda("arm64")
+        fake.names[0x404058] = "__imp_fopen"
+        load = _words(_adrp(8, CODE_START, 0x404058), _ldr(8, 8, 0x58), _branch(8, link=True))
+        self.assertEqual(self._names(fake, load + _words(0xD503201F) * 4), {0x404058: "fopen"})
+
+    def test_an_arm64_ida_thunk_function_is_still_named(self):
+        fake = FakeIda("arm64")
+        names = self._names(fake, _words(_bl(CODE_START, THUNK)) + _words(0xD503201F) * 4)
+        self.assertEqual(names, {THUNK: "fgets"})
 
 
 if __name__ == "__main__":
