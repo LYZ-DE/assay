@@ -113,6 +113,15 @@ class FuzzTests(unittest.TestCase):
         self.assertEqual(expired["status"], "budget_exhausted")
         self.assertLessEqual(expired["runs"], 20)
 
+    def test_a_stop_request_ends_the_search_and_progress_reports_the_counts(self):
+        snapshots = []
+        report = fuzz(parse_config(), max_runs=1000, save=False, progress=snapshots.append,
+                      stop=lambda: len(snapshots) >= 2)
+        self.assertEqual(report["status"], "stopped")
+        self.assertEqual([item["runs"] for item in snapshots], [64, 128])
+        self.assertEqual(report["runs"], 128)
+        self.assertEqual(set(snapshots[-1]), {"runs", "corpus", "edges", "findings"})
+
     def test_new_edges_grow_the_corpus(self):
         report = fuzz(parse_config(), max_runs=200, save=False)
         self.assertGreater(report["coverage"]["edges"], report["baseline"]["edges"])

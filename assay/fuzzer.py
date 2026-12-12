@@ -466,13 +466,15 @@ def _finding(config: RunConfig, layout: Layout, kind: str, signature: str, blob:
 
 def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeout_ms: int = DEFAULT_TIMEOUT_MS,
          instructions: int = DEFAULT_INSTRUCTIONS, run_timeout_ms: int = DEFAULT_RUN_TIMEOUT_MS, seed: int = 0,
-         seeds=(), seed_dir=None, save: bool = True) -> dict:
+         seeds=(), seed_dir=None, save: bool = True, progress=None, stop=None) -> dict:
     """Fuzz a saved configuration and report every input that ends a run abnormally.
 
     regions selects what to mutate; without it every buffer, stub input and non-pointer argument
     is used. seeds are extra input blobs (AFL++ files, for example) to start from, and seed_dir
     receives the corpus and the crashing inputs as AFL++-style files. save stores the inputs of
-    each finding as a run configuration and reports its ID.
+    each finding as a run configuration and reports its ID. progress receives a running count
+    of runs, corpus entries, edges and findings, and stop is polled before each run so a caller
+    can end the search early.
     """
     _size(max_runs, 1, MAX_RUNS, "max_runs ")
     _size(timeout_ms, 1, MAX_TIMEOUT_MS, "timeout_ms ")
@@ -507,7 +509,11 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
     sweep_limit = max_runs // 2
     swept = 0
     runs = 0
+    stopped = False
     while runs < max_runs and (runs == 0 or monotonic() < deadline):
+        if stop is not None and stop():
+            stopped = True
+            break
         candidate = None if runs == 0 or swept >= sweep_limit else next(sweep, None)
         if runs == 0:
             blob = corpus[0]
@@ -541,6 +547,8 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
         elif kind == "unmodeled":
             signature = _signature(kind, result)
             unmodeled.setdefault(signature, {"reason": result["reason"], "stop": result["stop"]})
+        if progress is not None and not runs & 0x3F:
+            progress({"runs": runs, "corpus": len(corpus), "edges": len(edges), "findings": len(findings)})
     elapsed = monotonic() - started
     reported = [_finding(config, layout, kind, signature, blob, instructions=instructions,
                          run_timeout_ms=run_timeout_ms, save=save)
@@ -549,7 +557,7 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
         "version": 1, "target": _target(config), "input": _describe_input(layout),
         "budget": {"max_runs": max_runs, "timeout_ms": timeout_ms, "instructions": instructions,
                    "run_timeout_ms": run_timeout_ms, "seed": seed},
-        "status": "completed" if runs >= max_runs else "budget_exhausted",
+        "status": "stopped" if stopped else "completed" if runs >= max_runs else "budget_exhausted",
         "runs": runs, "elapsed_ms": int(elapsed * 1000), "runs_per_second": round(runs / elapsed, 1) if elapsed else None,
         "sweep_runs": swept,
         "outcomes": dict(outcomes), "return_values": dict(returns),

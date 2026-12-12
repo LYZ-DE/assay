@@ -196,6 +196,8 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.branch_solve_button = _action(analysis, "按分支求解…", "assayBranchSolve", self._open_branch_solver)
         self.discover_button = _action(analysis, "发现输入字段…", "assayDiscoverFields", self._open_discover)
         self.discover_button.setToolTip("不声明输入位置，找出决定目标地址的内存字节并复跑核对")
+        self.fuzz_button = _action(analysis, "模糊测试…", "assayFuzz", self._open_fuzz)
+        self.fuzz_button.setToolTip("对当前运行配置做覆盖率引导的仿真模糊测试，报告崩溃、挂起和失败分支的输入")
         self.regression_button = _action(analysis, "回归测试…", "assayRegression", self._open_regression)
         _action(analysis, "整数约束求解…", "assayIntegerGoal", self._open_integer_goal)
         trace_menu = tools.addMenu("轨迹")
@@ -523,6 +525,25 @@ class AssayPanel(ida_kernwin.PluginForm):
             self.show_error(error)
             return
         DiscoverDialog(self.widget, config_id, self.trace).exec()
+
+    def _open_fuzz(self):
+        from .ida_fuzz_dialog import FuzzDialog
+
+        try:
+            config_id = self._export_run_config()
+        except Exception as error:
+            self.show_error(error)
+            return
+        FuzzDialog(self.widget, config_id, open_config=self._open_finding_config).exec()
+
+    def _open_finding_config(self, config_id):
+        from .run_config import load_config
+
+        self._apply_saved_config(load_config(config_id))
+        self._render_scope()
+        self._render()
+        self.tabs.setCurrentWidget(self.scope_page)
+        self.footer.setText(f"已载入模糊测试发现的运行配置 {config_id[:8]}。运行或单步即可复现。")
 
     def _open_angr(self):
         from .ida_angr_dialog import AngrDialog
