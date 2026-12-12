@@ -60,10 +60,18 @@ def tour_trace_compare(sessions: Sessions) -> None:
     for key in (b"A", b"B"):
         cfg = config(key)
         info = sessions.open_prepared(cfg.case, cfg.registers, cfg.buffers, args=cfg.args)
-        result = sessions.run(info["session_id"], 100, 250, 4, [], full_trace=True)
-        ids.append(result["trace_id"])
-        sessions.close(info["session_id"])
+        sid = info["session_id"]
+        sessions.configure_trace(sid, probes=[{"kind": "read", "start": hex(KEY), "end": hex(KEY + 1)}])
+        sessions.record(sid, "start", memory=True)
+        sessions.run(sid, 100, 250, 4)
+        ids.append(sessions.record(sid, "finish")["trace_id"])
+        sessions.close(sid)
     report = compare_traces(ids[0], ids[1])
+    read = report["observations"]["read"]
+    a, b = (read[side]["access"] for side in ("left", "right"))
+    print(f"   第 {read['sequence']} 条指令从参数 {a['argument']} + {a['offset']:#x} "
+          f"分别读到 {a['value']} 和 {b['value']}")
+    assert (a["value"], b["value"]) == ("0x41", "0x42")
     difference = report["difference"]
     print(f"   {report['status']}：第 {difference['sequence']} 条指令 {difference['left']['address']} 之后"
           f"分道扬镳（{difference['left']['next_pc']} 与 {difference['right']['next_pc']}）")

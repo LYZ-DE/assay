@@ -1,9 +1,8 @@
 """Coverage-guided fuzzing of one captured function with the Unicorn engine.
 
-Every run starts from a fresh guest, so an input that ends a run abnormally reproduces
-exactly when it is replayed. An input that reaches an instruction edge no earlier run reached
-is kept and mutated again. Crashes, hangs and the configured failure checkpoint are reported
-as findings, each with a saved run configuration a reviewer can replay.
+Every run starts from a fresh guest. Inputs reaching new edges are kept for mutation.
+Guest faults and failure checkpoints are replayed to check reproducibility. Budget
+limits and incomplete emulation are reported separately.
 """
 
 import random
@@ -16,7 +15,7 @@ from time import monotonic
 from .case import number
 from .engine import ARCHITECTURES, MAX_STEPS, MAX_TIMEOUT_MS as MAX_RUN_TIMEOUT_MS, Session
 from .run_config import RunConfig, export_config
-from .stop_info import TERMINAL_STOPS
+from .stop_info import ENGINE_FAILURES, TERMINAL_STOPS
 from .stubs import Stub, stubs_to_json
 
 
@@ -38,10 +37,8 @@ DEFAULT_RUN_TIMEOUT_MS = 50
 EMPTY_SOURCE_SIZE = 64
 MIN_BUFFER_REGION = 64
 UNTOUCHED_BUFFER_REGION = 256
-CRASH_REASONS = frozenset({"memory_fault", "invalid_instruction", "cpu_interrupt", "stub_error", "stub_limit",
-                           "syscall_error", "unmodeled_system_call", "branch_mismatch", "engine_error"})
-HANG_REASONS = frozenset({"timeout", "instruction_limit"})
-FINDING_KINDS = ("crash", "hang", "failure")
+CRASH_REASONS = frozenset({"memory_fault", "invalid_instruction", "cpu_interrupt"})
+FINDING_KINDS = ("crash", "failure")
 SEED_FOLDERS = ("queue", "crashes", "hangs")
 
 _INTERESTING_BYTES = (0x00, 0x01, 0x09, 0x0A, 0x0D, 0x20, 0x2B, 0x2D, 0x2E, 0x2F, 0x30, 0x39, 0x41, 0x42, 0x5A,
@@ -291,16 +288,20 @@ def _touched_ranges(session: Session) -> list[tuple[int, int]]:
 def _classify(result: dict) -> str:
     reason = result["reason"]
     if reason in TERMINAL_STOPS:
-        return "returned"
+        return reason
     if reason == "breakpoint":
         kind = result["detail"].get("checkpoint", {}).get("kind")
         return kind if kind in ("success", "failure") else "stopped"
-    if reason == "outside_code":
+    if reason in {"outside_code", "unmodeled_system_call"}:
         return "unmodeled"
     if reason in CRASH_REASONS:
         return "crash"
-    if reason in HANG_REASONS:
-        return "hang"
+    if reason in {"timeout", "instruction_limit", "stub_limit"}:
+        return "budget_exhausted"
+    if reason in ENGINE_FAILURES or reason in {"stub_error", "syscall_error"}:
+        return "blocked"
+    if reason == "branch_mismatch":
+        return "assertion_failed"
     return "other"
 
 
@@ -452,7 +453,7 @@ def _finding(config: RunConfig, layout: Layout, kind: str, signature: str, blob:
     finding = {
         "kind": kind, "reason": replay["reason"], "signature": signature, "reproduced": reproduced,
         "stop": replay["stop"], "instructions_dispatched": replay["instructions_dispatched"],
-        "return_value": replay["return_value"], "changed_registers": replay["changed_registers"],
+        "return_value": replay["stop"]["return_value"], "changed_registers": replay["changed_registers"],
         "stubs": replay["stubs"], "stub_output": replay["stub_output"],
         "input": {"size": len(blob), "hex": blob.hex() if len(blob) <= MAX_INLINE_INPUT else None,
                  "preview_hex": blob[:64].hex()},
@@ -500,6 +501,7 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
     edges: set = set()
     findings: dict[str, tuple] = {}
     unmodeled: dict[str, dict] = {}
+    interruptions: dict[str, dict] = {}
     outcomes: Counter = Counter()
     returns: Counter = Counter()
     baseline = None
@@ -532,7 +534,7 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
             returns[result["return_value"]] += 1
         if runs == 1:
             baseline = {"kind": kind, "reason": result["reason"], "stop": result["stop"],
-                        "return_value": result["return_value"],
+                        "return_value": result["stop"]["return_value"],
                         "instructions_dispatched": result["instructions_dispatched"],
                         "edges": len(session.coverage), "stub_warnings": result["stub_warnings"]}
         if session.coverage - edges:
@@ -547,6 +549,10 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
         elif kind == "unmodeled":
             signature = _signature(kind, result)
             unmodeled.setdefault(signature, {"reason": result["reason"], "stop": result["stop"]})
+        elif kind in {"blocked", "budget_exhausted", "assertion_failed"}:
+            item = interruptions.setdefault(result["reason"], {"kind": kind, "reason": result["reason"],
+                                                                "stop": result["stop"], "count": 0})
+            item["count"] += 1
         if progress is not None and not runs & 0x3F:
             progress({"runs": runs, "corpus": len(corpus), "edges": len(edges), "findings": len(findings)})
     elapsed = monotonic() - started
@@ -564,9 +570,11 @@ def fuzz(config: RunConfig, *, regions=None, max_runs: int = DEFAULT_RUNS, timeo
         "coverage": {"edges": len(edges), "instructions": len({address for edge in edges for address in edge if address is not None})},
         "corpus": len(corpus), "baseline": baseline, "findings": reported,
         "unmodeled": list(unmodeled.values()),
+        "interruptions": list(interruptions.values()),
     }
     if seed_dir is not None:
-        report["seeds"] = write_seeds(seed_dir, corpus, [item[2] for item in findings.values()])
+        crashes = [blob for kind, _, blob in findings.values() if kind == "crash"]
+        report["seeds"] = write_seeds(seed_dir, corpus, crashes)
     return report
 
 
@@ -591,7 +599,7 @@ def replay_inputs(config: RunConfig, files, *, regions=None, instructions: int =
         kind = _classify(result)
         counts[kind] += 1
         item = {"name": name, "size": len(data), "kind": kind, "reason": result["reason"], "stop": result["stop"],
-                "instructions_dispatched": result["instructions_dispatched"], "return_value": result["return_value"]}
+                "instructions_dispatched": result["instructions_dispatched"], "return_value": result["stop"]["return_value"]}
         if kind in FINDING_KINDS:
             item["signature"] = _signature(kind, result)
             if save:

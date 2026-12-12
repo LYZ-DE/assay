@@ -4,6 +4,7 @@ import os
 import random
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 from unittest import mock
@@ -65,6 +66,29 @@ class FuzzTests(unittest.TestCase):
         report = fuzz(parse_config(), max_runs=1, save=False)
         self.assertEqual((report["status"], report["runs"]), ("completed", 1))
         self.assertEqual((report["baseline"]["kind"], report["baseline"]["return_value"]), ("returned", "0x1"))
+
+    def test_incomplete_runs_never_create_crash_files_or_return_values(self):
+        for code, kind, reason in ((b"\x90\x90\xc3", "budget_exhausted", "instruction_limit"),
+                                   (b"\x0f\x05\xc3", "unmodeled", "unmodeled_system_call"),
+                                   (b"\x90", "range_end", "range_end")):
+            with self.subTest(reason=reason):
+                case = replace(parse_case(), end=ENTRY + len(code), spans=(Span(ENTRY, code, "code"),))
+                config = replace(parse_config(), case=case)
+                report = fuzz(config, max_runs=1, instructions=1, seed_dir=self.directory / reason)
+                self.assertEqual(report["outcomes"], {kind: 1})
+                self.assertEqual(report["baseline"]["reason"], reason)
+                self.assertIsNone(report["baseline"]["return_value"])
+                self.assertEqual((report["findings"], report["return_values"]), ([], {}))
+                self.assertFalse((self.directory / reason / "crashes").exists())
+                replay = replay_inputs(config, [("input", b"A")], instructions=1)
+                self.assertEqual(replay["counts"], {kind: 1})
+                self.assertIsNone(replay["results"][0]["return_value"])
+
+    def test_failure_checkpoint_is_a_finding_but_not_a_crash_file(self):
+        report = fuzz(replace(parse_config(), checkpoints={"failure": ENTRY}), max_runs=1,
+                      seed_dir=self.directory / "failure")
+        self.assertEqual(report["findings"][0]["kind"], "failure")
+        self.assertFalse((self.directory / "failure" / "crashes").exists())
 
     def test_the_default_regions_follow_the_bytes_the_function_reads(self):
         report = fuzz(parse_config(), max_runs=1, save=False)

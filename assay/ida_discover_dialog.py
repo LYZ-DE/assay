@@ -6,6 +6,7 @@ from PySide6 import QtCore, QtWidgets
 
 from .branches import observed_branches
 from .case import number
+from .ida_present import replay_notes
 from .model_solver import discover_fields
 from .run_config import load_config
 
@@ -150,6 +151,5 @@ def render_discover_report(report: dict) -> str:
         checkpoint = stop.get("checkpoint") or {}
         lines.append(f"复跑 {replay.get('status')}  {stop.get('reason')}"
                      + (f"  检查点 {checkpoint.get('address')}" if checkpoint else ""))
-    for item in report.get("differences") or []:
-        lines.append(f"差异 {item}")
+    lines.extend(replay_notes(report))
     return "\n".join(lines)

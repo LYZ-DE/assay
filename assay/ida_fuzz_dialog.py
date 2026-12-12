@@ -10,11 +10,13 @@ from .fuzzer import (DEFAULT_INSTRUCTIONS, DEFAULT_RUNS, DEFAULT_RUN_TIMEOUT_MS,
 from .model_solver import fuzz_config
 
 
-OUTCOME_LABELS = {"returned": "正常返回", "success": "成功分支", "failure": "失败分支", "crash": "崩溃",
-                  "hang": "挂起", "unmodeled": "未建模", "stopped": "停在断点", "other": "其他"}
+OUTCOME_LABELS = {"returned": "正常返回", "range_end": "选区结束", "success": "成功分支", "failure": "失败分支",
+                  "crash": "仿真异常", "hang": "挂起", "budget_exhausted": "单次预算耗尽", "blocked": "执行受阻",
+                  "assertion_failed": "断言失败", "unmodeled": "未建模", "stopped": "停在断点", "other": "其他"}
 OUTCOME_COLORS = {"returned": "#6f8f96", "success": "#3d9970", "failure": "#c98a00", "crash": "#c0392b",
-                  "hang": "#d9730d", "unmodeled": "#8a8f94", "stopped": "#8a8f94", "other": "#8a8f94"}
-KIND_LABELS = {"crash": "崩溃", "hang": "挂起", "failure": "失败分支"}
+                  "range_end": "#6f8f96", "budget_exhausted": "#d9730d", "blocked": "#8a8f94",
+                  "assertion_failed": "#c98a00", "hang": "#d9730d", "unmodeled": "#8a8f94",
+                  "stopped": "#8a8f94", "other": "#8a8f94"}
 STATUS_LABELS = {"completed": "已完成", "budget_exhausted": "时间预算用尽", "stopped": "已停止"}
 ERROR_COLOR = "#c0392b"
 ACCENT = "#167282"
@@ -69,7 +71,7 @@ def finding_rows(report: dict) -> list[list[str]]:
     rows = []
     for item in report.get("findings") or ():
         stop = item.get("stop") or {}
-        rows.append([KIND_LABELS.get(item["kind"], item["kind"]), item.get("reason", ""),
+        rows.append([OUTCOME_LABELS.get(item["kind"], item["kind"]), item.get("reason", ""),
                      stop.get("instruction_pc") or stop.get("pc") or "", _preview(item.get("input") or {}),
                      (item.get("config_id") or "未保存")[:8]])
     return rows
@@ -78,7 +80,7 @@ def finding_rows(report: dict) -> list[list[str]]:
 def finding_detail(finding: dict) -> str:
     """The stop, registers and input of one finding as the text the details pane shows."""
     stop = finding.get("stop") or {}
-    lines = [f"{KIND_LABELS.get(finding['kind'], finding['kind'])}  {finding.get('reason')}  "
+    lines = [f"{OUTCOME_LABELS.get(finding['kind'], finding['kind'])}  {finding.get('reason')}  "
              f"指令 {stop.get('instruction_pc') or stop.get('pc')}"]
     if not finding.get("reproduced", True):
         lines.append("复跑结果与发现时不一致，请以重新运行的结果为准。")
@@ -93,8 +95,10 @@ def finding_detail(finding: dict) -> str:
         lines.append(f"桩 {stop['stub']}")
     if stop.get("evidence"):
         lines.append(f"证据 {stop['evidence'].get('kind')}")
-    lines.append(f"已执行指令 {finding.get('instructions_dispatched')}  "
-                 f"返回寄存器 {finding.get('return_value')}")
+    lines.append(f"已执行指令 {finding.get('instructions_dispatched')}")
+    register = stop.get("return_register_at_stop")
+    if register:
+        lines.append(f"停机寄存器 {register['name']}={register['value']}")
     changed = finding.get("changed_registers") or {}
     if changed:
         lines.append("寄存器 " + "  ".join(f"{name}={value}" for name, value in sorted(changed.items())))
@@ -114,9 +118,19 @@ def unmodeled_lines(report: dict) -> list[str]:
     lines = []
     for item in report.get("unmodeled") or ():
         stop = item.get("stop") or {}
+        if item.get("reason") == "unmodeled_system_call":
+            lines.append(f"系统调用未建模，停在 {stop.get('instruction_pc') or stop.get('pc')}。")
+            continue
+        if not stop.get("import"):
+            lines.append(f"跳到未捕获的地址 {stop.get('target_pc') or stop.get('pc')}，请核对仿真范围。")
+            continue
         lines.append(f"跳到未捕获的地址 {stop.get('target_pc') or stop.get('pc')}"
-                     + (f"（导入 {stop['import']}）" if stop.get("import") else "")
+                     + f"（导入 {stop['import']}）"
                      + "，在「外部调用桩…」里为它配置桩后重试。")
+    for item in report.get("interruptions") or ():
+        stop = item["stop"]
+        lines.append(f"{OUTCOME_LABELS[item['kind']]} {item['count']} 次，原因 {item['reason']}，"
+                     f"首次停在 {stop.get('instruction_pc') or stop.get('pc')}。")
     return lines
 
 
@@ -187,8 +201,7 @@ class FuzzDialog(QtWidgets.QDialog):
         heading.addStretch(1)
         heading.addWidget(target)
         root.addLayout(heading)
-        hint = QtWidgets.QLabel("每次运行都从全新客体开始：先逐位置尝试特征值，再随机变异并保留到达新指令边的输入。"
-                                "崩溃、挂起和失败分支会复跑确认，并保存成可复跑的运行配置。")
+        hint = QtWidgets.QLabel("每次从初始配置运行。仿真异常和失败分支会独立复跑，执行受阻和预算耗尽单独统计。")
         hint.setObjectName("assayFuzzHint")
         hint.setWordWrap(True)
         root.addWidget(hint)
@@ -226,7 +239,7 @@ class FuzzDialog(QtWidgets.QDialog):
         self.regions = QtWidgets.QLineEdit()
         self.regions.setPlaceholderText('留空自动；例如 [{"kind": "buffer", "address": "0x3000", "size": 64}]')
         self.seed_dir = QtWidgets.QLineEdit()
-        self.seed_dir.setPlaceholderText("留空不导出；把语料和崩溃输入写成 AFL++ 风格的 queue/ 与 crashes/")
+        self.seed_dir.setPlaceholderText("留空不导出。语料和仿真异常输入分别写入 queue/ 与 crashes/")
         self.seeds = QtWidgets.QLineEdit()
         self.seeds.setPlaceholderText("留空；起始种子文件或 AFL++ 输出目录，多个用空格分隔")
         self.save = QtWidgets.QCheckBox("把每条发现的输入保存成运行配置")
@@ -404,7 +417,7 @@ class FuzzDialog(QtWidgets.QDialog):
         if rows:
             self.table.selectRow(0)
         else:
-            self.details.setPlainText("没有发现异常输入。")
+            self.details.setPlainText("部分运行未完成，请先检查停止原因。" if notes else "本次未记录仿真异常或失败分支。")
 
     def _chip(self, text: str, color: str) -> QtWidgets.QLabel:
         chip = QtWidgets.QLabel(f'<span style="color:{color};">●</span> {text}')

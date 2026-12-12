@@ -6,7 +6,8 @@ from pathlib import Path
 from PySide6 import QtCore, QtWidgets
 
 from .angr_backend import MAX_ARGS
-from .angr_runner import command, regression_request, response
+from .angr_runner import command, environment_notes, regression_request, response
+from .stubs import stubs_to_json
 from .file_names import SUITE_FILTER, SUITE_SUFFIX, with_suffix
 from .regression import MAX_TESTS, normalize_suite
 
@@ -64,6 +65,7 @@ class RegressionDialog(QtWidgets.QDialog):
         self.initial_args = tuple(inputs.args) if inputs is not None else ()
         self.initial_buffers = tuple(inputs.buffers) if inputs is not None else ()
         self.initial_registers = dict(inputs.registers) if inputs is not None else {}
+        self.stubs = stubs_to_json(getattr(inputs, "stubs", ()))
         self.result = None
         self.filename = None
         self.running = False
@@ -78,11 +80,13 @@ class RegressionDialog(QtWidgets.QDialog):
         target = _plain_label(f"{case.name}   {case.start:#x} — {case.end:#x}   {case.abi}")
         layout.addWidget(target)
         layout.addWidget(_plain_label("每行是一组用例。用逗号分隔参数，寄存器预期写作 rax=0x2a, rbx=0。"))
-        if self.initial_buffers or self.initial_registers:
-            inherited = _plain_label(f"每组用例从运行参数带入 {len(self.initial_buffers)} 个缓冲区和 "
-                                     f"{len(self.initial_registers)} 个初始寄存器。")
+        if self.initial_buffers or self.initial_registers or self.stubs:
+            inherited = _plain_label(f"每组用例从运行参数带入 {len(self.initial_buffers)} 个缓冲区、"
+                                     f"{len(self.initial_registers)} 个初始寄存器、{len(self.stubs)} 个外部调用桩。")
             inherited.setObjectName("assayRegressionInitialState")
             layout.addWidget(inherited)
+        for message in environment_notes(inputs).get("environment_warnings", ()):
+            layout.addWidget(_plain_label(message))
 
         toolbar = QtWidgets.QHBoxLayout()
         self.add_button = self._button("添加用例", self._add_test)
@@ -362,7 +366,7 @@ class RegressionDialog(QtWidgets.QDialog):
             suite = self._read_rows()
             program, arguments, directory = command()
             self.payload = regression_request(self.case, suite, buffers=self.initial_buffers,
-                                              registers=self.initial_registers)
+                                              registers=self.initial_registers, stubs=self.stubs)
         except (OSError, ValueError) as error:
             self.summary.setText(str(error))
             return

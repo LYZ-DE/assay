@@ -104,6 +104,14 @@ class ModelSolverTests(unittest.TestCase):
         self.assertEqual(report["status"], "candidate_pending")
         self.assertEqual(report["differences"][0]["field"], "outcome")
 
+    def test_a_replay_that_passes_an_avoided_address_stays_pending(self):
+        model = parse_model({**MODEL, "avoid": [hex(ENTRY + 3)]}, case=CASE, buffers=CONFIG.buffers)
+        with mock.patch("assay.angr_runner.invoke_path", return_value=candidate(0x41)):
+            report = solve_model(CONFIG, model)
+        self.assertEqual(report["status"], "candidate_pending")
+        self.assertEqual(report["differences"], [{"field": "avoid", "expected": "not reached",
+                                                  "actual": hex(ENTRY + 3)}])
+
     def test_solver_outcomes_are_reported_separately(self):
         for status in ("no_solution", "budget_exhausted", "blocked"):
             with self.subTest(status=status):

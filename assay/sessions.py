@@ -65,6 +65,8 @@ class _Recording:
     names: tuple[str, ...]
     initial: dict[str, str] | None
     memory: bool
+    stack: bool
+    arguments: bool
     provenance: dict[str, str] | None
     result: dict | None = None
     final: dict[str, str] | None = None
@@ -72,8 +74,8 @@ class _Recording:
 
     def summary(self) -> dict:
         recorder = self.spool.recorder
-        result = {"active": self.ended is None, "mode": self.mode, "memory": self.memory,
-                  "retained": recorder.retained, "omitted": recorder.omitted}
+        result = {"active": self.ended is None, "mode": self.mode, "memory": self.memory, "stack": self.stack,
+                  "arguments": self.arguments, "retained": recorder.retained, "omitted": recorder.omitted}
         if self.ended is not None:
             result["ended"] = self.ended
         if self.spool.error is not None:
@@ -270,7 +272,8 @@ class Sessions:
             recording.ended = reason
 
     def record(self, session_id: str, action: str, *, mode: str = "registers",
-               register_trace: list[str] | None = None, memory: bool = False) -> dict:
+               register_trace: list[str] | None = None, memory: bool = False, stack: bool = False,
+               arguments: bool = False) -> dict:
         """Manage a bounded recording without executing any guest instructions."""
         with self._lock:
             session = self._get(session_id)
@@ -285,8 +288,10 @@ class Sessions:
                 raise ValueError("Recording action must be start, status, or finish")
             if recording is not None:
                 raise ValueError("Finish the existing recording before starting another")
-            if mode not in ("registers", "flow") or type(memory) is not bool:
-                raise ValueError("Recording mode must be registers or flow and memory must be boolean")
+            if mode not in ("registers", "flow") or not all(type(v) is bool for v in (memory, stack, arguments)):
+                raise ValueError("Use registers or flow mode and boolean memory, stack and arguments options")
+            if stack and session.case.debugger_stack is not None:
+                raise ValueError("Automatic stack tracing requires a synthetic stack")
             if mode == "flow" and register_trace is not None:
                 raise ValueError("Flow recordings do not accept register selection")
             if session.reason not in RESUMABLE_STOPS and session.reason != "ready":
@@ -295,12 +300,18 @@ class Sessions:
             previous = self._instructions_dispatched.get(session_id, 0)
             trace_id, path = create_trace_path()
             case = replace(session.case, spans=(*session.case.spans, *session.extra))
-            recorder = TraceRecorder(case, directory=path.parent, max_bytes=MAX_RECORD_BYTES)
+            decoder = self._record_decoder(case) if mode == "registers" else None
+            recorder = TraceRecorder(case, directory=path.parent, max_bytes=MAX_RECORD_BYTES, decode=decoder)
             recording = _Recording(_TraceSpool(recorder, previous, max_rows=MAX_RECORD_ROWS), trace_id, path,
-                                   mode, tuple(initial), initial if previous == 0 else None, memory,
+                                   mode, tuple(initial), initial if previous == 0 else None, memory, stack,
+                                   arguments and bool(session.argument_buffers),
                                    self._provenance(session_id, session))
             self._recordings[session_id] = recording
             return recording.summary()
+
+    @staticmethod
+    def _record_decoder(case):
+        return None
 
     @staticmethod
     def _update_recording(recording: _Recording, session: Session, result: dict, total: int) -> None:
@@ -324,7 +335,8 @@ class Sessions:
         result = recording.summary()
         if recorder.retained and recording.result is not None:
             stop = recording.result
-            metadata = {"mode": recording.mode, "memory": recording.memory}
+            metadata = {"mode": recording.mode, "memory": recording.memory or recording.arguments,
+                        "arguments": recording.arguments, "stack": recording.stack}
             if recording.ended is not None:
                 metadata["ended"] = recording.ended
             recorder.save(recording.path, register_names=recording.names, status=stop["reason"], pc=stop["pc"],
@@ -383,7 +395,8 @@ class Sessions:
 
             sink = both
         return session.run(instructions, timeout_ms, trace_limit, register_trace=register_trace,
-                           register_trace_sink=sink, sink_registers=names, capture_memory=recording.memory)
+                           register_trace_sink=sink, sink_registers=names, capture_memory=recording.memory,
+                           capture_stack=recording.stack, capture_arguments=recording.arguments)
 
     @staticmethod
     def _run_windowed_trace(session, instructions, timeout_ms, trace_limit, names, initial, case, previous,

@@ -17,6 +17,9 @@ from assay.model_solver import (run_angr_case, run_angr_config, run_regression_c
 from assay.run_config import describe_config
 from assay.trace_compare import TraceCompareContinuation, compare_traces
 from assay.trace_query import list_comparisons, query_trace
+from assay.trace_source import trace_source
+from assay.trace_values import trace_values
+from assay.trace_loops import trace_loop
 from assay.verification import DEFAULT_BATCH_INSTRUCTIONS
 from assay.wasm import DEFAULT_FUEL
 
@@ -475,16 +478,20 @@ async def assay_checkpoints(session_id: str, checkpoints: Checkpoints | None = N
 @tool(title="Start, inspect or finish a continuous Unicorn trace")
 async def assay_record(session_id: str, action: str,
                        instance_id: str | None = None, mode: str = "registers",
-                       register_trace: list[str] | None = None, memory: bool = False) -> dict[str, Any]:
+                       register_trace: list[str] | None = None, memory: bool = False,
+                       stack: bool = False, arguments: bool = False) -> dict[str, Any]:
     """Record across explicit run or step calls, without executing anything by itself.
 
     Start before the first run to capture the entry. Flow mode records instruction pointers and
     completion only. Register mode also records register deltas. Memory recording is opt-in and
     persists configured read/write probe events wholly within user-mapped guest buffers.
+    Set stack=true separately to record synthetic stack accesses relative to the initial SP.
+    Set arguments=true to capture unambiguous argument buffers without manually configuring probes.
+    For assay_trace_values, use registers mode with both stack and arguments enabled.
     Finish publishes a trace_id. Use status for recording progress or a limit/error.
     """
     return await _invoke("record", instance_id, session_id=session_id, action=action, mode=mode,
-                         register_trace=register_trace, memory=memory)
+                         register_trace=register_trace, memory=memory, stack=stack, arguments=arguments)
 
 
 @tool(title="List labeled Assay comparison runs")
@@ -502,20 +509,86 @@ async def assay_comparison_history(target: ComparisonTarget | None = None, curso
 async def assay_trace_query(trace_id: str, cursor: int | None = None, limit: int = 32,
                             pc: str | None = None, register: str | None = None,
                             first_sequence: int | None = None, last_sequence: int | None = None,
-                            instance_id: str | None = None) -> dict[str, Any]:
+                            instance_id: str | None = None, fold_loops: bool = False,
+                            stack_offset: int | None = None, stack_size: int = 1) -> dict[str, Any]:
     """Read a page from a trace saved by the Assay panel or a run with save_trace or full_trace.
 
     Use limit=0 for the case and stop summary. Filter by exact instruction PC, a case-insensitive
     register name whose value changed, or inclusive first_sequence and last_sequence bounds.
     A register filter returns only that register's changes. The scan is bounded, so an empty
     page may have a next_cursor. Pass it as cursor with the same trace ID and filters to continue.
+    Use stack_offset (signed bytes relative to initial SP) and stack_size to match overlapping
+    stack accesses, including partial writes. Set fold_loops=true without filters to compact paths up to 64
+    instructions per round. A repeated row covers sequence through last_sequence inclusive.
+    Query that range without folding to inspect values. A scan boundary can split a long loop.
     Omit instance_id to read the server's shared trace directory without an open IDB.
     """
     options = dict(trace_id=trace_id, cursor=cursor, limit=limit, pc=pc, register=register,
-                   first_sequence=first_sequence, last_sequence=last_sequence)
+                   first_sequence=first_sequence, last_sequence=last_sequence, fold_loops=fold_loops,
+                   stack_offset=stack_offset, stack_size=stack_size)
     if instance_id is None:
         return await asyncio.to_thread(query_trace, **options)
     return await _invoke("query_trace", instance_id, **options)
+
+
+@tool(title="Inspect loop formulas, register steps and memory accesses by iteration")
+async def assay_trace_loop(trace_id: str, sequence: int, period: int, iterations: int,
+                           first_round: int = 1, limit: int = 16, target_offset: int | None = None,
+                           instance_id: str | None = None) -> dict[str, Any]:
+    """Pass sequence, period and iterations from a repeated row in assay_trace_query(fold_loops=true).
+
+    Use target_offset (1-based instruction within the round) to select another output from targets.
+    For paging, pass next_round as first_round with the same target_offset and group. Limit 1 to 32.
+    Only the displayed rounds are summarized. Register operands are round-entry values. Each output
+    indexes formulas from zero when matched, otherwise check reason. Registers are [before, after].
+    Memory is limited to eight observations per round. Check memory_omitted. Steps are observed
+    differences, not proof of future behavior. Use assay_trace_values for a single original sequence.
+    """
+    options = dict(trace_id=trace_id, sequence=sequence, period=period, iterations=iterations,
+                   first_round=first_round, limit=limit, target_offset=target_offset)
+    if instance_id is None:
+        return await asyncio.to_thread(trace_loop, **options)
+    return await _invoke("trace_loop", instance_id, **options)
+
+
+@tool(title="Locate recorded writes preceding a buffer or stack read")
+async def assay_trace_source(trace_id: str, sequence: int, read_index: int = 1,
+                             end_sequence: int | None = None, instance_id: str | None = None) -> dict[str, Any]:
+    """Look up a completed instruction's recorded read (1-based among reads).
+
+    Each fragment gives the last observed write in this window and byte values in memory order.
+    This is evidence from the recording only. Missing writes do not prove initial input.
+    For window_limit fragments only, pass next_end_sequence as end_sequence with the original
+    sequence and read_index. Retain the newer results for all other bytes.
+    """
+    options = dict(trace_id=trace_id, sequence=sequence, read_index=read_index, end_sequence=end_sequence)
+    if instance_id is None:
+        return await asyncio.to_thread(trace_source, **options)
+    return await _invoke("trace_source", instance_id, **options)
+
+
+@tool(title="Explain a recorded integer calculation across registers and memory")
+async def assay_trace_values(trace_id: str, sequence: int, target: str = "output",
+                             read_index: int = 1, instance_id: str | None = None) -> dict[str, Any]:
+    """Trace an x86/x64 output or one recorded read back through its operands.
+
+    Set target="output" for the instruction result or target="read" with a 1-based read_index.
+    Use a GUI trace or an IDA assay_record registers trace with the desired memory capture enabled.
+    Nodes refer to zero-based parent indices. A reference points to an already expanded node.
+    Read expression.status first. For matched expressions, text uses fixed-width arithmetic
+    (uN truncates, sN interprets signed, join_le packs low to high). Bindings give observed
+    values, source locations, byte offsets and zero-based node indices. An unavailable
+    expression includes a reason. Only the recorded path and inputs were checked.
+    When present, expression.simplified.text contains a reduced form with optional named
+    temporaries. Its steps use zero-based node indices. expression.text retains the original
+    unless original_omitted is set, in which case it contains the reduced form.
+    A partial result has gaps. A read without a recorded writer is an observation, not proof of
+    initial input. The window covers up to 4096 instructions and the result up to 64 nodes.
+    """
+    options = dict(trace_id=trace_id, sequence=sequence, target=target, read_index=read_index)
+    if instance_id is None:
+        return await asyncio.to_thread(trace_values, **options)
+    return await _invoke("trace_values", instance_id, **options)
 
 
 @tool(title="Compare two shared Assay traces")
@@ -530,6 +603,9 @@ async def assay_trace_compare(left_trace_id: str, right_trace_id: str,
     from each trace's entry. A register filter adds that register's recorded before/after changes.
     The result counts the matching rows in this call. On partial, pass back the continuation with the
     same IDs and options. A gap or an incomplete observation returns inconclusive with its evidence.
+    observations reports initial_registers on page one and the first observed register change
+    difference, read and write value differences per page. Keep the earliest of each across pages.
+    byte_offsets are relative to the access, not to the argument. These are observations, not causality.
     Omit instance_id to read the server's shared trace directory without an open IDB.
     """
     options = dict(left_trace_id=left_trace_id, right_trace_id=right_trace_id, address_mode=address_mode,
@@ -603,9 +679,11 @@ async def assay_fuzz(config_id: str, regions: list[dict[str, Any]] | None = None
     {"kind": "stdin", "size": 32}, {"kind": "file", "path": "license.txt", "size": 32} or
     {"kind": "arg", "index": 1, "size": 8, "mutate": true}. A pointer argument stays fixed
     unless mutate is true.
-    findings lists the crashes, hangs (over the per-run budget) and failure-checkpoint hits, each
+    findings lists emulated faults (crash) and failure-checkpoint hits, each
     with its stop, the input preview and, when save is true, a config_id to replay with
-    assay_open or assay_inspect. unmodeled lists transfers to code or imports no stub models.
+    assay_open or assay_inspect. unmodeled lists missing code, imports and system calls.
+    interruptions groups blocked runs, exhausted per-run budgets and assertion failures by reason.
+    A guest fault does not establish a native crash. range_end has no function return value.
     return_values counts the values the function returned. seed_dir receives the corpus and the
     crashing inputs as AFL++-style queue/ and crashes/ files, and seeds names input files or an
     AFL++ output directory to start from. Runs in the server process, so IDA stays responsive.
@@ -628,7 +706,7 @@ async def assay_fuzz_replay(config_id: str, paths: list[str], regions: list[dict
     paths lists files or directories; a directory with queue, crashes or hangs folders is read as
     an AFL++ output directory. Each input is padded or cut to the input size and mapped onto the
     regions, exactly as assay_fuzz maps its own inputs. results gives each file's outcome and
-    stop, and a config_id for every crash, hang or failure-checkpoint hit when save is true.
+    stop, and a config_id for every emulated fault or failure-checkpoint hit when save is true.
     """
     from assay.model_solver import replay_config
 
@@ -821,7 +899,7 @@ async def assay_regression(tests: list[RegressionTest], address: str | None = No
     to use the attached GUI selection. Args are unsigned decimal or hex strings. Expectations
     may check a normal return, range end, return value, or final registers. Reports passed,
     failed, and blocked separately. Each actual result includes structured stop information.
-    Use config_id for a saved function and its initial buffers and registers. Omit address and end
+    Use config_id for a saved function, buffers, registers and external-call stubs. Omit address and end
     with config_id. Omitting a test's args inherits the saved arguments. Passing [] overrides them.
     """
     suite = {"version": 1, "tests": tests}

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 DLL_NAME = "assay.dll"
 # The MCP bridges import the `assay` package, so the sources travel with the DLL.
 ROOT_FILES = ("README.md", "requirements-dev.txt", "requirements.txt", "requirements-wasm.txt",
-              "run_ida_mcp.py", "run_mcp.py")
+              "run_ida_mcp.py", "run_mcp.py", "examples/headless_tour.py")
 
 
 def build_version() -> str:

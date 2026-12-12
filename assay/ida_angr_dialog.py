@@ -7,9 +7,10 @@ import ida_lines
 import ida_segment
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .angr_runner import command, request, response, symbolic_demo_request, symbolic_path_request
+from .angr_runner import command, environment_notes, request, response, symbolic_demo_request, symbolic_path_request
 from .case import number
 from .ida_present import describe, stop_address
+from .stubs import stubs_to_json
 from .symbolic_demo import PATH_AVOIDS, PATH_GOALS
 
 
@@ -75,6 +76,7 @@ class AngrDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.case = case
         self.inputs = inputs
+        self.stubs = stubs_to_json(getattr(inputs, "stubs", ()))
         self.result = None
         self.concrete_result = None
         self.timed_out = False
@@ -132,9 +134,11 @@ class AngrDialog(QtWidgets.QDialog):
             self.arguments.setText(", ".join(hex(value) for value in self.inputs.args))
         self.arguments.setReadOnly(self.case.debugger_stack is not None)
         form.addRow("&参数（逗号分隔）", self.arguments)
-        if self.inputs is not None and (self.inputs.registers or self.inputs.buffers):
-            form.addRow(_label(f"已带入 {len(self.inputs.registers)} 个初始寄存器和 "
-                               f"{len(self.inputs.buffers)} 个缓冲区。"))
+        if self.inputs is not None and (self.inputs.registers or self.inputs.buffers or self.stubs):
+            form.addRow(_label(f"已带入 {len(self.inputs.registers)} 个初始寄存器、"
+                               f"{len(self.inputs.buffers)} 个缓冲区、{len(self.stubs)} 个外部调用桩。"))
+        for message in environment_notes(self.inputs).get("environment_warnings", ()):
+            form.addRow(_label(message))
         self.limit = QtWidgets.QSpinBox()
         self.limit.setRange(1, 10_000)
         self.limit.setValue(1024)
@@ -209,7 +213,8 @@ class AngrDialog(QtWidgets.QDialog):
         if self.inputs is not None:
             case = replace(case, spans=case.spans + self.inputs.buffers)
             registers = self.inputs.registers
-        payload = request(case, args=args, registers=registers, instructions=self.limit.value(), register_trace=[])
+        payload = request(case, args=args, registers=registers, instructions=self.limit.value(), register_trace=[],
+                          stubs=self.stubs)
         self._start(payload, mode="concrete")
 
     def _demo(self):

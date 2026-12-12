@@ -50,7 +50,8 @@ class PackageTests(unittest.TestCase):
                                  f"{sha256(b'MZ fake dll').hexdigest()}  assay.dll\n")
                 self.assertEqual(json.loads(package.read(prefix + "Assay-Distribution.json")),
                                  {"format": "assay.windows-distribution", "version": "9.9.9"})
-                for name in ("README.md", "run_ida_mcp.py", "run_mcp.py", "requirements.txt", "assay/case.py"):
+                for name in ("README.md", "run_ida_mcp.py", "run_mcp.py", "requirements.txt", "assay/case.py",
+                             "examples/headless_tour.py"):
                     self.assertIn(prefix + name, names)
                 self.assertNotIn(prefix + "ida_plugin/assay_ida.py", names)
                 self.assertNotIn(prefix + "Install-AssayIda.ps1", names)

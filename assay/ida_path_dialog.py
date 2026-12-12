@@ -91,7 +91,7 @@ class PathDialog(AngrDialog):
                 case = replace(case, spans=case.spans + self.inputs.buffers)
                 registers = self.inputs.registers
             args = [number(value.strip()) for value in self.arguments.text().split(",") if value.strip()]
-            payload = path_request(case, spec, args=args, registers=registers)
+            payload = path_request(case, spec, args=args, registers=registers, stubs=self.stubs)
         except (ValueError, KeyError) as error:
             self.concrete_summary.setText(str(error))
             return

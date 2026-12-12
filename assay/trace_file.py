@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 import tempfile
+from bisect import bisect_right
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from .case import Case
+from .trace_stack import stack_query, touches_stack
 
 _INDEX_STRIDE = 256
 _MAX_INDEX_POINTS = 512
@@ -96,9 +98,12 @@ def save_trace(path: str | Path, case: Case, rows: Collection[dict[str, Any]], *
 class TraceRecorder:
     """Spool instruction records to a private file until the GUI resets the session."""
 
-    def __init__(self, case: Case, *, directory: str | Path | None = None, max_bytes: int | None = None) -> None:
+    def __init__(self, case: Case, *, directory: str | Path | None = None, max_bytes: int | None = None,
+                 decode=None) -> None:
         self.case = case
-        self._spool = tempfile.TemporaryFile(mode="w+b", buffering=0, dir=directory, prefix="assay-trace-")
+        self.decode = decode
+        self.initial_registers = {}
+        self._spool = tempfile.TemporaryFile(mode="w+b", buffering=64 * 1024, dir=directory, prefix="assay-trace-")
         self._max_bytes = max_bytes
         self._index_stride = _INDEX_STRIDE
         self._sequence_points = []
@@ -118,6 +123,10 @@ class TraceRecorder:
         count = 0
         try:
             for row in rows:
+                if self.decode:
+                    operation = self.decode(row["address"], row["size"])
+                    if operation:
+                        row["operation"] = operation
                 data = _json_line(row)
                 if self._max_bytes is not None and position + len(data) > self._max_bytes:
                     raise ValueError("Recording reached its storage limit")
@@ -136,6 +145,7 @@ class TraceRecorder:
                     raise OSError("Could not write a complete instruction record")
                 position += len(data)
                 count += 1
+            self._spool.flush()
         except Exception:
             self._spool.truncate(offset)
             raise
@@ -149,6 +159,76 @@ class TraceRecorder:
     def _chunks(self) -> Iterator[bytes]:
         self._spool.seek(0)
         yield from iter(lambda: self._spool.read(64 * 1024), b"")
+
+    def search_batches(self, text="", register="", *, offset=0, first_sequence=None, last_sequence=None):
+        """Yield bounded batches of (byte offset, row) from the current recording.
+
+        Re-seek after each yield so exporting a snapshot between UI ticks is harmless.
+        """
+        query = " ".join(text.casefold().split())
+        register = register.lower()
+        pcs = None
+        argument = None
+        stack = (None, 1) if query == "stack" else stack_query(query)
+        if stack is not None:
+            query = ""
+        if query.startswith("arg") and query[3:].isdecimal() and len(query) <= 6:
+            argument = int(query[3:])
+            query = ""
+        if query.startswith("pc="):
+            pcs = {value.strip() for value in query[3:].split(",")}
+            query = ""
+        if query.startswith("#"):
+            digits = query[1:]
+            if not digits.isdecimal() or len(digits) > 20:
+                return
+            first_sequence = last_sequence = int(digits)
+            query = ""
+        if first_sequence is not None and self._sequence_points:
+            i = bisect_right(self._sequence_points, first_sequence, key=lambda point: point[0])
+            if i:
+                offset = max(offset, self._sequence_points[i - 1][1])
+        end = self._spool.seek(0, os.SEEK_END)
+        while offset < end:
+            self._spool.seek(offset)
+            matches = []
+            for _ in range(256):
+                if offset >= end:
+                    break
+                data = self._spool.readline()
+                if not data:
+                    raise OSError("轨迹记录提前结束。")
+                position, offset = offset, offset + len(data)
+                row = json.loads(data)
+                if last_sequence is not None and row["sequence"] > last_sequence:
+                    if matches:
+                        yield matches
+                    return
+                if first_sequence is not None and row["sequence"] < first_sequence:
+                    continue
+                if pcs is not None and row["address"].lower() not in pcs:
+                    continue
+                if stack is not None and not touches_stack(row, *stack):
+                    continue
+                if argument is not None and not any(a.get("argument") == argument for a in row.get("memory", ())):
+                    continue
+                if register and register not in row["changes"]:
+                    continue
+                if query:
+                    fields = [row["address"], row.get("disassembly", ""), row["next_pc"]]
+                    for name, change in row["changes"].items():
+                        fields.extend((name, change["before"], change["after"]))
+                    for access in row.get("memory", ()):
+                        fields.extend((access["address"], access["kind"], access.get("value", "")))
+                        if "argument" in access:
+                            fields.append(f"arg{access['argument']}+{access['offset']:#x}")
+                    if not any(query in " ".join(value.casefold().split()) for value in fields):
+                        continue
+                matches.append((position, row))
+                if row["sequence"] == last_sequence:
+                    yield matches
+                    return
+            yield matches
 
     def save(self, path: str | Path, *, register_names: Sequence[str], status: str,
              pc: str | None = None, detail: dict[str, Any] | None = None,

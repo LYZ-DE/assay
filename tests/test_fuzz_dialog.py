@@ -42,7 +42,7 @@ class RenderTests(unittest.TestCase):
 
     def test_outcome_and_return_chips_keep_a_stable_order(self):
         self.assertEqual(outcome_chips(sample_report()),
-                         [("returned", "正常返回", 4321), ("crash", "崩溃", 621), ("hang", "挂起", 58)])
+                         [("returned", "正常返回", 4321), ("crash", "仿真异常", 621), ("hang", "挂起", 58)])
         self.assertEqual(return_chips(sample_report()), [("0x1", 4000), ("0x2", 321)])
         many = {"return_values": {f"0x{index}": index for index in range(10)}}
         self.assertEqual(return_chips(many), [("0x9", 9), ("0x8", 8), ("0x7", 7), ("0x6", 6), ("0x5", 5), ("0x4", 4)])
@@ -50,9 +50,9 @@ class RenderTests(unittest.TestCase):
     def test_a_finding_row_and_its_detail_describe_the_stop(self):
         finding = sample_report()["findings"][0]
         self.assertEqual(finding_rows(sample_report()),
-                         [["崩溃", "memory_fault", "0x102c", "41" + " 00" * 15 + " …", "01234567"]])
+                         [["仿真异常", "memory_fault", "0x102c", "41" + " 00" * 15 + " …", "01234567"]])
         detail = finding_detail(finding)
-        self.assertIn("崩溃  memory_fault  指令 0x102c", detail)
+        self.assertIn("仿真异常  memory_fault  指令 0x102c", detail)
         self.assertIn("访存 read 0x4000  8 字节", detail)
         self.assertIn("证据 unmapped_memory", detail)
         self.assertIn("寄存器 rax=0x0", detail)
@@ -95,7 +95,7 @@ class DialogTests(unittest.TestCase):
         self.addCleanup(dialog.close)
         dialog.show_report(sample_report())
         self.assertEqual(dialog.table.rowCount(), 1)
-        self.assertEqual(dialog.table.item(0, 0).text(), "崩溃")
+        self.assertEqual(dialog.table.item(0, 0).text(), "仿真异常")
         self.assertEqual(dialog.table.item(0, 2).text(), "0x102c")
         self.assertIn("memory_fault", dialog.details.toPlainText())
         self.assertIn("跳到未捕获的地址 0x5000", dialog.unmodeled.text())
@@ -103,7 +103,11 @@ class DialogTests(unittest.TestCase):
         self.assertIn("已完成 · 用时 14.7 秒", dialog.status.text())
         dialog.show_report({})
         self.assertEqual(dialog.table.rowCount(), 0)
-        self.assertEqual(dialog.details.toPlainText(), "没有发现异常输入。")
+        self.assertEqual(dialog.details.toPlainText(), "本次未记录仿真异常或失败分支。")
+        dialog.show_report({"outcomes": {"budget_exhausted": 3}, "interruptions": [
+            {"kind": "budget_exhausted", "count": 3, "reason": "instruction_limit", "stop": {"pc": "0x1001"}}]})
+        self.assertIn("未完成", dialog.details.toPlainText())
+        self.assertIn("instruction_limit", dialog.unmodeled.text())
 
     def test_starting_a_search_fills_the_dialog_with_its_report(self):
         code = bytes.fromhex("b801000000" "c3")  # mov eax, 1 ; ret

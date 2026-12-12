@@ -7,6 +7,8 @@ from unittest import mock
 from assay.case import Case, Span
 from assay.trace_compare import compare_traces
 from assay.trace_file import save_trace
+from assay.trace_query import query_trace
+from assay.trace_source import trace_source
 
 
 ENTRY = 0x1000
@@ -56,6 +58,52 @@ class TraceCompareTests(unittest.TestCase):
         self.assertEqual((report["status"], report["reason"], report["compared"]), ("equal", "recorded_rows_match", 4))
         self.assertEqual(report["evidence"]["control_flow"]["status"], "equal")
         self.assertEqual(report["evidence"]["code"]["status"], "equal")
+
+    def test_folding_stops_at_gaps_incomplete_steps_and_scan_boundaries(self):
+        records = [row(i, ENTRY, 2, ENTRY) for i in range(1, 4201)]
+        records[2]["status"] = "unconfirmed"
+        records[6]["next_pc"] = hex(ENTRY + 10)
+        del records[4]
+        # Leave the original final sequence in the header despite the gap.
+        tid = "f" * 32
+        save_trace(self.traces / f"{tid}.trace", CASE, records, register_names=[],
+                   omitted=1, status="timeout")
+        first = query_trace(tid, fold_loops=True)
+        self.assertEqual([(r["sequence"], r.get("last_sequence")) for r in first["rows"]],
+                         [(1, 2), (3, None), (4, None), (6, 7), (8, 4097)])
+        self.assertEqual(first["rows"][1]["status"], "unconfirmed")
+        self.assertIsNotNone(first["next_cursor"])
+        second = query_trace(tid, cursor=first["next_cursor"], fold_loops=True)
+        self.assertEqual(second["rows"][0]["sequence"], 4098)
+        self.assertEqual(second["rows"][0]["last_sequence"], 4200)
+        self.assertIsNone(second["next_cursor"])
+
+    def test_read_source_looks_back_across_windows_and_stops_before_the_selected_read(self):
+        rows = [row(i, ENTRY, 2, ENTRY) for i in range(1, 4101)]
+        store = {"kind": "write", "address": "0x6000", "size": 1, "value": "0x51"}
+        read = dict(store, kind="read")
+        rows[0]["memory"] = [store]
+        rows[-1]["memory"] = [read, dict(store, value="0x52"), dict(read, value="0x52"), store]
+        tid = self.returned(rows)
+        first = trace_source(tid, 4100)
+        self.assertEqual(first["fragments"][0]["status"], "window_limit")
+        previous = trace_source(tid, 4100, end_sequence=first["next_end_sequence"])
+        self.assertEqual(previous["fragments"][0]["writer"]["sequence"], 1)
+        second = trace_source(tid, 4100, read_index=2)
+        self.assertEqual(second["fragments"][0]["written_hex"], "52")
+        self.assertIsNone(second["next_end_sequence"])
+
+    def test_read_source_reports_missing_and_conflicting_evidence(self):
+        store = {"kind": "write", "address": "0x6000", "size": 1, "value": "0x51"}
+        read = dict(store, kind="read", value="0x52")
+        rows = [dict(TAKEN[0], memory=[store]), TAKEN[1], dict(TAKEN[2], memory=[read])]
+        self.assertEqual(trace_source(self.returned(rows), 3)["fragments"][0]["status"], "mismatch")
+        rows[1] = dict(TAKEN[1], memory_omitted=1)
+        fragment = trace_source(self.returned(rows), 3)["fragments"][0]
+        self.assertEqual(fragment["status"], "gap")
+        self.assertIsNone(fragment["writer"])
+        rows[:2] = TAKEN[:2]
+        self.assertEqual(trace_source(self.returned(rows), 3)["fragments"][0]["status"], "no_write_seen")
 
     def test_first_divergence_reports_the_branch_and_its_evidence(self):
         report = compare_traces(self.returned(TAKEN), self.returned(SKIPPED))

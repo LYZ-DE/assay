@@ -4,6 +4,7 @@ from collections import deque
 from typing import TypedDict
 
 from .case import MAX_ADDRESS
+from .trace_observations import PageObservations, register_delta
 from .trace_query import MAX_LIMIT, query_trace
 
 
@@ -82,11 +83,6 @@ def _next_address(row, summary, base):
     return int(row["next_pc"], 16) - base
 
 
-def _change(row, register):
-    change = row["changes"].get(register)
-    return (int(change["before"], 16), int(change["after"], 16)) if change is not None else None
-
-
 def _row_difference(left, right, left_summary, right_summary, left_base, right_base, register):
     if int(left["address"], 16) - left_base != int(right["address"], 16) - right_base:
         return "instruction_address"
@@ -102,7 +98,7 @@ def _row_difference(left, right, left_summary, right_summary, left_base, right_b
         return "incomplete_instruction"
     if _next_address(left, left_summary, left_base) != _next_address(right, right_summary, right_base):
         return "next_pc"
-    if register is not None and _change(left, register) != _change(right, register):
+    if register is not None and register_delta(left, register) != register_delta(right, register):
         return "register_change"
     return None
 
@@ -209,6 +205,8 @@ def compare_traces(left_trace_id: str, right_trace_id: str, *, address_mode: str
                 raise ValueError(f"Register {register} was not recorded in the {side} trace")
     left_base = int(left_case["start"], 16) if address_mode == "relative" else 0
     right_base = int(right_case["start"], 16) if address_mode == "relative" else 0
+    observations = PageObservations(left.summary, right.summary, first)
+    result["observations"] = observations.items
 
     while True:
         sequence = first + result["compared"]
@@ -234,6 +232,8 @@ def compare_traces(left_trace_id: str, right_trace_id: str, *, address_mode: str
             break
         reason = _row_difference(left_row, right_row, left.summary, right.summary,
                                  left_base, right_base, register)
+        if reason in (None, "next_pc", "register_change"):
+            observations.observe(left_row, right_row)
         if reason is not None:
             status = "inconclusive" if reason in INCONCLUSIVE_REASONS else "diverged"
             return _finish(result, status, reason, difference=difference)

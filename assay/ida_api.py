@@ -46,6 +46,11 @@ def _signature_metadata(signature: FunctionSignature) -> dict:
 class Emulator(Sessions):
     """Create one instance per Hex-Rays MCP database lease and reuse it between calls."""
 
+    @staticmethod
+    def _record_decoder(case):
+        from .ida_trace_ops import trace_decoder
+        return trace_decoder(case)
+
     def run(self, *args, **kwargs) -> dict:
         return annotate_ida_stop(super().run(*args, **kwargs))
 
@@ -182,12 +187,28 @@ class Emulator(Sessions):
 
     def query_trace(self, trace_id: str, *, cursor: int | None = None, limit: int = 32,
                     pc: int | str | None = None, register: str | None = None,
-                    first_sequence: int | None = None, last_sequence: int | None = None) -> dict:
+                    first_sequence: int | None = None, last_sequence: int | None = None,
+                    fold_loops: bool = False, stack_offset: int | None = None, stack_size: int = 1) -> dict:
         """Read a shared trace snapshot without opening an emulation session."""
         from .trace_query import query_trace
 
         return query_trace(trace_id, cursor=cursor, limit=limit, pc=pc, register=register,
-                           first_sequence=first_sequence, last_sequence=last_sequence)
+                           first_sequence=first_sequence, last_sequence=last_sequence, fold_loops=fold_loops,
+                           stack_offset=stack_offset, stack_size=stack_size)
+
+    def trace_source(self, trace_id: str, sequence: int, *, read_index: int = 1,
+                     end_sequence: int | None = None) -> dict:
+        from .trace_source import trace_source
+
+        return trace_source(trace_id, sequence, read_index=read_index, end_sequence=end_sequence)
+
+    def trace_loop(self, trace_id: str, sequence: int, period: int, iterations: int, **options) -> dict:
+        from .trace_loops import trace_loop
+        return trace_loop(trace_id, sequence, period, iterations, **options)
+
+    def trace_values(self, trace_id: str, sequence: int, **options) -> dict:
+        from .trace_values import trace_values
+        return trace_values(trace_id, sequence, **options)
 
     def compare_traces(self, left_trace_id: str, right_trace_id: str, *, address_mode: str = "relative",
                        register: str | None = None, max_rows: int = 512,

@@ -7,10 +7,14 @@ import stat
 from bisect import bisect_right
 from contextlib import contextmanager
 from heapq import nsmallest
+from itertools import chain, islice
 from pathlib import Path
 from uuid import uuid4
 
+from .abi import MAX_CALL_ARGS
 from .case import MAX_ADDRESS, MAX_SPANS, case_dir
+from .trace_folding import fold_batches
+from .trace_stack import touches_stack
 
 
 MAX_LIMIT = 128
@@ -199,6 +203,11 @@ def _recording(value):
             or type(value.get("memory")) is not bool):
         raise ValueError("Invalid trace recording metadata")
     result = {"mode": value["mode"], "memory": value["memory"]}
+    for key in ("stack", "arguments"):
+        if key in value:
+            if type(value[key]) is not bool:
+                raise ValueError(f"Invalid {key} recording flag")
+            result[key] = value[key]
     if "ended" in value:
         result["ended"] = _text(value["ended"], "Recording stop reason", 64)
     return result
@@ -249,6 +258,15 @@ def _memory_rows(value):
         if int(address, 16) + size > MAX_ADDRESS + 1:
             raise ValueError("Memory access extends beyond the address space")
         event = {"kind": access["kind"], "address": address, "size": size}
+        if "stack_offset" in access:
+            offset = access["stack_offset"]
+            if (type(offset) is not int or not 0 <= int(address, 16) - offset <= MAX_ADDRESS
+                    or "argument" in access or "offset" in access):
+                raise ValueError("Invalid stack location in trace")
+            event["stack_offset"] = offset
+        if "argument" in access or "offset" in access:
+            event["argument"] = _uint(access.get("argument"), "Argument index", minimum=1, maximum=MAX_CALL_ARGS)
+            event["offset"] = _uint(access.get("offset"), "Buffer offset", maximum=int(address, 16))
         if "value" in access:
             observed_word = _word(access["value"])
             if size > 8 or int(observed_word, 16) >= (1 << (8 * size)):
@@ -272,6 +290,8 @@ def _row(value, sequence, address, names, register):
     row = {"sequence": sequence, "address": address, "size": _uint(value.get("size"), "Instruction size", minimum=1),
            "next_pc": _address(value.get("next_pc"), "Next PC"), "status": status, "changes": projected,
            "disassembly": _text(value.get("disassembly", ""), "Disassembly", 4096)}
+    if "operation" in value:
+        row["operation"] = _text(value["operation"], "Instruction operands", 160)
     if "memory" in value:
         row["memory"] = _memory_rows(value["memory"])
     if "memory_omitted" in value:
@@ -321,11 +341,48 @@ def _indexed_start(stream, index, first, data_start, snapshot, total):
     return candidate
 
 
+def _matching_rows(stream, size, result, first, last, pc, register, stack_offset, stack_size):
+    start = stream.tell()
+    summary = result["summary"]
+    names = set(summary["register_names"])
+    previous = 0
+    while result["scanned"] < MAX_SCAN_ROWS:
+        offset = stream.tell()
+        if offset >= size or offset - start >= MAX_SCAN_BYTES:
+            break
+        raw = _json_line(stream, MAX_ROW_BYTES, "trace row")
+        sequence = _uint(raw.get("sequence"), "Trace sequence", minimum=previous + 1, maximum=summary["total"])
+        previous = sequence
+        if sequence > last:
+            result["next_cursor"] = None
+            return
+        result["scanned"] += 1
+        position = stream.tell()
+        result["next_cursor"] = position if position < size and sequence < last else None
+        if sequence >= first:
+            address = _address(raw.get("address"), "Instruction address")
+            changes = raw.get("changes")
+            if not isinstance(changes, dict):
+                raise ValueError("Invalid register changes in trace row")
+            if (pc is None or pc == address) and (register is None or register in changes):
+                row = _row(raw, sequence, address, names, register)
+                if stack_offset is None or touches_stack(row, stack_offset, stack_size):
+                    yield offset, row
+        if sequence == last:
+            return
+
+
 def query_trace(trace_id: str, *, cursor: int | None = None, limit: int = 32, pc: int | str | None = None,
                 register: str | None = None, first_sequence: int | None = None,
-                last_sequence: int | None = None) -> dict:
+                last_sequence: int | None = None, fold_loops: bool = False,
+                stack_offset: int | None = None, stack_size: int = 1) -> dict:
     """Return one page of shared trace rows and a byte cursor to continue scanning."""
     _uint(limit, "Limit", maximum=MAX_LIMIT)
+    if stack_offset is not None and type(stack_offset) is not int:
+        raise ValueError("Stack offset must be a signed byte offset")
+    _uint(stack_size, "Stack size", minimum=1)
+    if type(fold_loops) is not bool or (fold_loops and any(x is not None for x in (pc, register, stack_offset))):
+        raise ValueError("fold_loops must be a boolean and requires an unfiltered instruction path")
     pc = _maybe_address(pc, "Instruction PC")
     first = 1 if first_sequence is None else _uint(first_sequence, "First sequence", minimum=1)
     last = MAX_ADDRESS if last_sequence is None else _uint(last_sequence, "Last sequence", minimum=1)
@@ -342,8 +399,7 @@ def query_trace(trace_id: str, *, cursor: int | None = None, limit: int = 32, pc
             raise ValueError("Shared trace changed before its header could be read")
         header = _json_line(stream, MAX_HEADER_BYTES, "trace header")
         summary = _summary(header)
-        names = set(summary["register_names"])
-        if register is not None and register not in names:
+        if register is not None and register not in summary["register_names"]:
             raise ValueError(f"Register {register} was not recorded in this trace")
         start = stream.tell()
         if cursor is not None:
@@ -362,36 +418,24 @@ def query_trace(trace_id: str, *, cursor: int | None = None, limit: int = 32, pc
         stream.seek(start)
         rows = result["rows"]
         page_bytes = 0
-        previous_sequence = 0
-        while len(rows) < limit and result["scanned"] < MAX_SCAN_ROWS:
-            offset = stream.tell()
-            if offset >= size or offset - start >= MAX_SCAN_BYTES:
+        source = _matching_rows(stream, size, result, first, last, pc, register, stack_offset, stack_size)
+        if fold_loops:
+            batches = iter(lambda: list(islice(source, 128)), [])
+            events = chain.from_iterable(fold_batches(batches))
+        else:
+            events = source
+        for offset, row in events:
+            used = len(json.dumps(row, ensure_ascii=True, separators=(",", ":")))
+            if len(rows) == limit or (rows and page_bytes + used > MAX_PAGE_BYTES):
+                # Folding looks ahead. Resume at the first undisplayed original row.
+                result["next_cursor"] = offset
+                if not fold_loops:
+                    result["scanned"] -= 1
                 break
-            raw = _json_line(stream, MAX_ROW_BYTES, "trace row")
-            sequence = _uint(raw.get("sequence"), "Trace sequence", minimum=previous_sequence + 1,
-                             maximum=summary["total"])
-            previous_sequence = sequence
-            if sequence > last:
-                return result
-            result["scanned"] += 1
-            if sequence >= first:
-                address = _address(raw.get("address"), "Instruction address")
-                changes = raw.get("changes")
-                if not isinstance(changes, dict):
-                    raise ValueError("Invalid register changes in trace row")
-                if (pc is None or pc == address) and (register is None or register in changes):
-                    row = _row(raw, sequence, address, names, register)
-                    used = len(json.dumps(row, ensure_ascii=True, separators=(",", ":")))
-                    if rows and page_bytes + used > MAX_PAGE_BYTES:
-                        result["next_cursor"] = offset
-                        result["scanned"] -= 1
-                        return result
-                    rows.append(row)
-                    page_bytes += used
-            if sequence == last:
-                return result
-        if stream.tell() < size:
-            result["next_cursor"] = stream.tell()
+            rows.append(row)
+            page_bytes += used
+            if not fold_loops and len(rows) == limit:
+                break
         return result
 
 

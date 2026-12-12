@@ -138,6 +138,15 @@ class BranchSolveTests(unittest.TestCase):
         self.assertEqual(report["differences"][0]["field"], "branch")
         self.assertEqual(report["differences"][0]["actual"], hex(FAIL))
 
+    def test_flip_keeps_a_candidate_that_passes_an_avoided_address(self):
+        model = parse_model({"name": "flip", "fields": [{"name": "key", "address": hex(IN), "type": "u8"}],
+                             "find": hex(OK), "avoid": [hex(ENTRY + 3)]}, case=CASE, buffers=self.config.buffers)
+        with mock.patch("assay.angr_runner.invoke_path", return_value=self.solved("41")):
+            report = solve_branch(self.config, model, BRANCH)
+        self.assertEqual(report["status"], "candidate_pending")
+        self.assertEqual(report["differences"], [{"field": "avoid", "expected": "not reached",
+                                                  "actual": hex(ENTRY + 3)}])
+
     def test_flip_needs_the_baseline_to_reach_the_branch(self):
         report = solve_branch(self.config, self.model, OK)
         self.assertEqual(report["status"], "blocked")

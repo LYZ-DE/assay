@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6 import QtCore, QtWidgets
 
+from .ida_present import replay_notes
 from .model_solver import solve_model
 from .models import list_models, parse_model, save_model
 from .run_config import load_config
@@ -12,7 +13,7 @@ from .run_config import load_config
 
 _STATUS_LABELS = {
     "verified": "已验证候选：复跑到达目标",
-    "candidate_pending": "待复跑候选：复跑未确认，差异见下",
+    "candidate_pending": "候选未通过复跑验证",
     "no_solution": "模型无解",
     "missing_state": "缺少状态或模型",
     "budget_exhausted": "预算耗尽",
@@ -140,6 +141,5 @@ def _render(report: dict) -> str:
     if replay:
         stop = replay["stop"]
         lines.append(f"复跑 {replay['status']}  停点 {stop['reason']}  {stop.get('instruction_pc', stop.get('pc'))}")
-    for item in report.get("differences") or []:
-        lines.append(f"差异 {item}")
+    lines.extend(replay_notes(report))
     return "\n".join(lines)

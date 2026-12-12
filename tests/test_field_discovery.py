@@ -130,6 +130,18 @@ class DiscoverFieldsTests(unittest.TestCase):
         self.assertEqual(report["fields"][0]["address"], hex(KEY))
         self.assertEqual(report["replay"]["stop"]["checkpoint"]["address"], hex(OK))
 
+    def test_a_replay_that_passes_an_avoided_address_stays_pending(self):
+        with mock.patch("assay.angr_runner.invoke_discover", return_value=discovered()) as invoke:
+            report = discover_fields(CONFIG, OK, avoid=[ENTRY + 3])
+        self.assertEqual(invoke.call_args.args[1]["avoid"], [hex(ENTRY + 3)])
+        self.assertEqual(report["status"], "candidate_pending")
+        self.assertEqual(report["differences"], [{"field": "avoid", "expected": "not reached",
+                                                  "actual": hex(ENTRY + 3)}])
+
+    def test_an_avoided_address_must_be_inside_the_captured_code(self):
+        with self.assertRaisesRegex(ValueError, "不在已捕获代码中"):
+            discover_fields(CONFIG, OK, avoid=[0x9000])
+
     def test_read_only_deciders_cannot_be_changed_by_an_input(self):
         fields = [{"address": "0x4000", "size": 4, "kind": "data", "writable": False}]
         with mock.patch("assay.angr_runner.invoke_discover",

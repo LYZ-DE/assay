@@ -63,6 +63,18 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual(report["outputs"], [])
                 self.assertEqual(report["differences"], [])
 
+    def test_reaching_an_avoided_address_fails_the_replay(self):
+        report = verify_fixed_input(fixture(), expect="success", avoid=[ENTRY + 3])
+        self.assertEqual((report["status"], report["observed"]), ("failed", "avoided"))
+        self.assertEqual(report["differences"], [{"field": "avoid", "expected": "not reached",
+                                                  "actual": hex(ENTRY + 3)}])
+        # The goal itself is still reached, and an address after it is not on the way to it.
+        self.assertEqual(verify_fixed_input(fixture(), expect="success")["status"], "passed")
+        self.assertEqual(verify_fixed_input(fixture(), expect="success", avoid=[ENTRY + 8])["status"], "passed")
+        self.assertEqual(verify_fixed_input(fixture(), expect="returned", avoid=[ENTRY + 8])["status"], "failed")
+        with self.assertRaisesRegex(ValueError, "不在已捕获代码中"):
+            verify_fixed_input(fixture(), expect="success", avoid=[0x9000])
+
     def test_snapshot_ignores_live_edits_and_preserves_source_session(self):
         config = fixture()
         source = Session(config.case, config.buffers, config.registers, args=config.args)

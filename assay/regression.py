@@ -120,7 +120,7 @@ def _evaluate(test, result):
 
 
 def run_suite(case: Case, suite: dict, *, instructions: int = 1024, timeout_ms: int = 1500,
-              registers: dict[str, int | str] | None = None) -> dict:
+              registers: dict[str, int | str] | None = None, stubs=()) -> dict:
     """Run one fresh concrete state per vector and compare its observed terminal state."""
     from .angr_backend import ARCHITECTURES, CALL_CONVENTIONS, MAX_INSTRUCTIONS, MAX_TIMEOUT_MS, run
 
@@ -157,7 +157,7 @@ def run_suite(case: Case, suite: dict, *, instructions: int = 1024, timeout_ms: 
                     if conflicts := sorted(overrides.intersection(used)):
                         raise ValueError(f"Initial register overrides conflict with arguments: {', '.join(conflicts)}")
                 result = run(case, args=args, registers=registers, instructions=instructions,
-                             timeout_ms=min(timeout_ms, remaining_ms))
+                             timeout_ms=min(timeout_ms, remaining_ms), stubs=stubs)
             except (ImportError, RuntimeError, ValueError) as error:
                 result = {"reason": "execution_error", "detail": {"error": str(error)}}
         evaluated = _evaluate(test, result)

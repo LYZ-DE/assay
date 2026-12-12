@@ -17,16 +17,19 @@ from .case import number
 from .engine import MAX_TRACE, Session
 from .execution_context import describe_session_setup
 from .ida_capture import capture, export, include_target
+from .ida_panel_layout import PanelLayout
 from .ida_present import annotate_ida_stop, describe, initial_setup_text, outside_target, stop_address
+from .ida_trace_browser import TRACE_ROWS, TraceBrowser
+from .ida_trace_ops import trace_decoder
 from .stop_info import RESUMABLE_STOPS
+from .trace_coverage import TraceCoverage
 from .trace_file import TraceRecorder
+from .verification import snapshot_config
 
 
 CONTINUABLE = RESUMABLE_STOPS | {"ready"}
-TRACE_ROWS = 64
 TRACE_CHUNK = 256
 RESUME_AFTER_CHUNK = {"instruction_limit", "timeout"}
-TRACE_STATUS = {"partial": "本条执行中断，差值可能不完整", "unconfirmed": "本条是否执行完成未确认"}
 
 
 def _label(text="", *, wrap=False, prominent=False):
@@ -55,6 +58,21 @@ def _action(menu, text, name, handler):
     return action
 
 
+def _menu_button(text, name):
+    button = QtWidgets.QPushButton(text)
+    button.setObjectName(name)
+    button.setMenu(QtWidgets.QMenu(button))
+    return button
+
+
+def _shortcut(text, name, action):
+    button = _button(text, name, action.trigger)
+    button.setToolTip(action.toolTip())
+    button.setEnabled(action.isEnabled())
+    action.enabledChanged.connect(button.setEnabled)
+    return button
+
+
 def _table(headers):
     table = QtWidgets.QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
@@ -79,11 +97,12 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.session = None
         self.run_inputs = None
         self.run_signature = None
-        self.stubs = ()
         self.analysis_preferences = {}
         self.last_result = None
         self.trace = deque(maxlen=TRACE_ROWS)
+        self.coverage = TraceCoverage()
         self.recorder = None
+        self.trace_browser = None
         self.timer = None
         self.running = False
         self.scope_highlight = None
@@ -101,8 +120,10 @@ class AssayPanel(ida_kernwin.PluginForm):
     def load(self, case, *, preserve_source=False, from_pseudocode=False):
         same_case = self.session is not None and self.session.case == case
         reuse_inputs = preserve_source or same_case
+        source = self.session if reuse_inputs else None
         self._replace_session(case, self.run_inputs if reuse_inputs else None,
-                              signature=self.run_signature if reuse_inputs else None)
+                              signature=self.run_signature if reuse_inputs else None,
+                              stubs=source.stubs if source else (), syscalls=source.syscalls if source else None)
         self.capture_error = None
         if not preserve_source:
             self.pending_boundaries.clear()
@@ -114,9 +135,10 @@ class AssayPanel(ida_kernwin.PluginForm):
             if not preserve_source:
                 self.tabs.setCurrentWidget(self.scope_page)
 
-    def _replace_session(self, case, inputs, *, signature=None):
-        session = (Session(case, stubs=self.stubs) if inputs is None
-                   else Session(case, inputs.buffers, inputs.registers, args=inputs.args, stubs=self.stubs))
+    def _replace_session(self, case, inputs, *, signature=None, stubs=(), syscalls=None):
+        session = (Session(case, stubs=stubs, syscalls=syscalls) if inputs is None
+                   else Session(case, inputs.buffers, inputs.registers, args=inputs.args,
+                                stubs=stubs, syscalls=syscalls))
         if inputs is not None:
             session.set_checkpoints(inputs.checkpoints)
         if self.register_filter and not set(self.register_filter).issubset(session.trace_register_names):
@@ -143,17 +165,15 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.source = _label(wrap=True, prominent=True)
         self.scope = _label(wrap=True)
         self.scope.setObjectName("assayScopeAddress")
-        self.range_hint = _label(wrap=True)
-        self.range_hint.setObjectName("assayPendingRange")
-        self.range_hint.hide()
         self.mono = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
         self.scope.setFont(self.mono)
         self.header = QtWidgets.QGridLayout()
         self.header.setSpacing(5)
         root.addLayout(self.header)
-        root.addWidget(self.range_hint)
 
         self.controls = QtWidgets.QWidget()
+        # Override IDA's wide dialog-button minimum only inside the dock toolbar.
+        self.controls.setStyleSheet("QPushButton { min-width: 0px; padding: 3px 4px; }")
         controls = QtWidgets.QHBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(4)
@@ -166,19 +186,21 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.step_button = _button("单步", "assayStep", lambda: self._execute(1))
         self.range_button = _button("范围…", "assayRange", self._edit_range)
         self.range_button.setToolTip("输入起点和终点。也可在代码视图用 Alt+Shift+J 和 Alt+Shift+K 标记。")
-        self.layout_button = QtWidgets.QPushButton("布局")
-        self.layout_button.setObjectName("assayLayout")
-        layout_menu = QtWidgets.QMenu(self.layout_button)
+        self.layout_button = _menu_button("布局", "assayLayout")
+        layout_menu = self.layout_button.menu()
         self.layout_columns = _action(layout_menu, "三窗并排", "assayLayoutColumns", lambda: self._arrange_views(False))
         self.layout_bottom = _action(layout_menu, "代码并排，插件在下", "assayLayoutBottom", lambda: self._arrange_views(True))
         self.pseudocode_button = _action(layout_menu, "在伪代码中查看", "assayViewScopeInPseudocode", self._show_scope_pseudocode)
-        self.layout_button.setMenu(layout_menu)
-        self.tools_button = QtWidgets.QPushButton("工具")
-        self.tools_button.setObjectName("assayTools")
-        tools = QtWidgets.QMenu(self.tools_button)
-        self.tools_button.setMenu(tools)
+        self.execution_marks = layout_menu.addAction("F5 显示本次执行次数")
+        self.execution_marks.setCheckable(True)
+        self.execution_marks.setChecked(True)
+        self.execution_marks.setToolTip("仅统计已完成的映射指令。同一行各地址次数不一致时显示最小值到最大值。")
+        self.execution_marks.toggled.connect(self._show_execution)
+        self.tools_button = _menu_button("工具", "assayTools")
+        tools = self.tools_button.menu()
         self.inputs_button = _action(tools, "运行参数…", "assayInputs", self._open_inputs)
         self.inputs_button.setToolTip("读取 IDA 函数签名，填写参数值、初始寄存器和访存缓冲区")
+        self.inputs_shortcut = _shortcut("参数…", "assayInputsShortcut", self.inputs_button)
         self.reset_button = _action(tools, "重置", "assayReset", self._reset)
         self.snapshot_button = _action(tools, "从调试停点…", "assayDebugSnapshot", self._open_debug_snapshot)
         self.evidence_button = _action(tools, "运行依据…", "assayRunEvidence", self._open_run_evidence)
@@ -188,22 +210,33 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.branches_button.setToolTip("观察、断言或强制分支走向")
         analysis = tools.addMenu("分析与验证")
         self.analysis_button = _action(analysis, "分析函数…", "assayAnalyzeFunction", self._open_function_analysis)
+        self.angr_button = _action(analysis, "用 angr 运行…", "assayAngr", self._open_angr)
+        analysis.addSeparator()
         self.verify_button = _action(analysis, "验证固定输入…", "assayVerifyFixedInput", self._open_verification)
         self.verify_batch_button = _action(analysis, "批量验证…", "assayVerifyBatch", self._open_batch_verification)
-        self.angr_button = _action(analysis, "用 angr 运行…", "assayAngr", self._open_angr)
+        self.regression_button = _action(analysis, "回归测试…", "assayRegression", self._open_regression)
+        analysis.addSeparator()
         self.path_button = _action(analysis, "路径求解…", "assayPathSolve", self._open_path_solver)
         self.model_button = _action(analysis, "计算模型…", "assayModel", self._open_model)
         self.branch_solve_button = _action(analysis, "按分支求解…", "assayBranchSolve", self._open_branch_solver)
         self.discover_button = _action(analysis, "发现输入字段…", "assayDiscoverFields", self._open_discover)
         self.discover_button.setToolTip("不声明输入位置，找出决定目标地址的内存字节并复跑核对")
-        self.fuzz_button = _action(analysis, "模糊测试…", "assayFuzz", self._open_fuzz)
-        self.fuzz_button.setToolTip("对当前运行配置做覆盖率引导的仿真模糊测试，报告崩溃、挂起和失败分支的输入")
-        self.regression_button = _action(analysis, "回归测试…", "assayRegression", self._open_regression)
         _action(analysis, "整数约束求解…", "assayIntegerGoal", self._open_integer_goal)
+        analysis.addSeparator()
+        self.fuzz_button = _action(analysis, "模糊测试…", "assayFuzz", self._open_fuzz)
+        self.fuzz_button.setToolTip("查看覆盖率、仿真异常、失败分支和未完成的运行")
         trace_menu = tools.addMenu("轨迹")
         self.trace_paths_button = _action(trace_menu, "路径归并…", "assayTracePaths", self._open_trace_paths)
         self.trace_paths_button.setToolTip("载入完整函数，汇总同一函数的多份 Trace")
         self.trace_register_button = _action(trace_menu, "选择寄存器…", "assayTraceRegisters", self._choose_registers)
+        self.trace_arguments = trace_menu.addAction("记录参数缓冲区读写和值")
+        self.trace_arguments.setCheckable(True)
+        self.trace_arguments.setChecked(True)
+        self.trace_arguments.setToolTip("轨迹会保存参数缓冲区的访问地址和最多 8 字节的读写值。可在运行前关闭。")
+        self.trace_stack = trace_menu.addAction("记录仿真栈读写和值")
+        self.trace_stack.setCheckable(True)
+        self.trace_stack.setChecked(True)
+        self.trace_stack.setToolTip("记录相对起始 SP 的栈访问和最多 8 字节的值。调试器快照不启用。")
         self.trace_save_button = _action(trace_menu, "保存 Trace…", "assaySaveTrace", self._save_trace)
         self.trace_copy_button = _action(trace_menu, "复制轨迹 ID", "assayCopyTrace", self._copy_trace_id)
         self.comparison_menu = tools.addMenu("配置与对照")
@@ -212,10 +245,16 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.comparison_menu.addAction("打开运行配置…", self._open_saved_config)
         self.keep_run = _action(self.comparison_menu, "保留本次为对照…", "assayKeepRun", self._keep_comparison_run)
         self.replay_run = _action(self.comparison_menu, "复跑对照…", "assayReplayComparison", self._replay_comparison_run)
-        for button in (self.run_button, self.step_button, self.range_button, self.layout_button, self.tools_button):
+        self.compare_current = _action(self.comparison_menu, "本次与历史对照…", "assayCompareCurrent",
+                                       lambda: self._compare_runs(current=True))
+        self.compare_saved = _action(self.comparison_menu, "比较两份历史对照…", "assayCompareSaved",
+                                     lambda: self._compare_runs(current=False))
+        for button in (self.run_button, self.step_button, self.range_button, self.inputs_shortcut,
+                       self.layout_button, self.tools_button):
+            padding = 26 if button.menu() else 16
+            button.setFixedWidth(button.fontMetrics().horizontalAdvance(button.text()) + padding)
             controls.addWidget(button)
         controls.addStretch(1)
-        self._layout_header(False)
 
         status = QtWidgets.QFrame()
         status.setObjectName("assayStatus")
@@ -223,6 +262,7 @@ class AssayPanel(ida_kernwin.PluginForm):
             "QFrame#assayStatus { border-left: 3px solid #368d97; }"
         )
         status_layout = QtWidgets.QVBoxLayout(status)
+        self.status_layout = status_layout
         status_layout.setContentsMargins(8, 4, 5, 4)
         status_layout.setSpacing(3)
         self.status_title = _label(wrap=True, prominent=True)
@@ -236,11 +276,21 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.jump_button = _button("跳到停点", "assayJump", self._jump_stop)
         self.include_button = _button("纳入并重跑", "assayInclude", self._include)
         self.include_button.setToolTip("把 IDA 已识别的目标函数加入仿真范围，再从原入口运行")
+        self.stub_shortcut = _shortcut("外部调用桩…", "assayStubShortcut", self.stubs_button)
+        self.cancel_range = _button("取消选取", "assayCancelRange", self._cancel_range)
+        self.cancel_range.setToolTip("清除待选标记，恢复原来的仿真会话")
+        actions.addWidget(self.cancel_range)
         actions.addWidget(self.jump_button)
         actions.addWidget(self.include_button)
+        actions.addWidget(self.stub_shortcut)
         actions.addStretch(1)
         status_layout.addLayout(actions)
         root.addWidget(status)
+        self.pending_preview = _label(wrap=True)
+        self.pending_preview.setObjectName("assayPendingRange")
+        self.pending_preview.setFont(self.mono)
+        self.pending_preview.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignLeft)
+        root.addWidget(self.pending_preview, 1)
 
         self.tabs = QtWidgets.QTabWidget()
         self.tabs.setObjectName("assayTabs")
@@ -249,7 +299,13 @@ class AssayPanel(ida_kernwin.PluginForm):
         scope_layout.setContentsMargins(4, 4, 4, 4)
         self.scope_note = _label(wrap=True)
         self.scope_note.setObjectName("assayScopeNote")
-        scope_layout.addWidget(self.scope_note)
+        self.scope_summary = QtWidgets.QVBoxLayout()
+        self.scope_summary.addWidget(self.scope_note)
+        self.boundary_preview = _label(wrap=True)
+        self.boundary_preview.setFont(self.mono)
+        self.boundary_preview.setObjectName("assayRangeInstructions")
+        self.scope_summary.addWidget(self.boundary_preview)
+        scope_layout.addLayout(self.scope_summary)
         self.scope_table = _table(["区间", "起点", "终点（不含）", "大小", "名称"])
         self.scope_table.setObjectName("assayScopeTable")
         for column in (1, 2, 3):
@@ -259,23 +315,25 @@ class AssayPanel(ida_kernwin.PluginForm):
         scope_layout.addWidget(self.scope_table)
         self.tabs.addTab(self.scope_page, "仿真范围")
 
-        self.trace_table = _table(["指令地址", "指令", "执行后 PC", "寄存器变化"])
+        self.trace_table = _table(["指令地址", "指令", "执行后 PC", "寄存器与访存"])
         self.trace_table.setObjectName("assayTrace")
         self.trace_table.cellDoubleClicked.connect(self._jump_trace)
         trace_header = self.trace_table.horizontalHeader()
         trace_header.resizeSection(1, 230)
         trace_header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.trace_table.setToolTip("双击跳到该指令。悬停查看完整的寄存器变化。")
-        self.tabs.addTab(self.trace_table, "执行轨迹")
+        self.trace_table.setToolTip("选择行查看执行后的 PC 和寄存器变化。双击跳到该指令。")
+        self.footer = _label(wrap=True)
+        self.footer.setMaximumHeight(self.footer.fontMetrics().lineSpacing() * 2 + 2)
+        root.addWidget(self.tabs, 1)
+        root.addWidget(self.footer)
+        self.panel_layout = PanelLayout(self.widget, self.scope_table, self.trace_table, self.mono, self._layout_header)
+        self.trace_browser = TraceBrowser(self.panel_layout.page, self.trace_table, self.mono, self._jump_event,
+                                          (self.keep_run, self.compare_current, self.compare_saved))
+        self.tabs.addTab(self.panel_layout.page, "执行轨迹")
         self.register_table = _table(["寄存器", "当前值"])
         self.register_table.setObjectName("assayRegisters")
         self.register_table.setToolTip("本次执行发生变化的寄存器以粗体显示")
         self.tabs.addTab(self.register_table, "寄存器")
-        root.addWidget(self.tabs, 1)
-
-        self.footer = _label(wrap=True)
-        self.footer.setMaximumHeight(self.footer.fontMetrics().lineSpacing() * 2 + 2)
-        root.addWidget(self.footer)
         from .ida_scope_highlight import ScopeHighlight
         from .ida_range_actions import RangeActions
 
@@ -286,6 +344,10 @@ class AssayPanel(ida_kernwin.PluginForm):
 
     def OnClose(self, form):
         self._release_trace()
+        self.widget.removeEventFilter(self.panel_layout)
+        self.trace_browser = None
+        self.panel_layout = None
+        self.pending_boundaries.clear()
         if self.range_actions is not None:
             self.range_actions.close()
             self.range_actions = None
@@ -302,6 +364,11 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.disassembly.clear()
 
     def _release_trace(self):
+        if self.scope_highlight is not None:
+            self.scope_highlight.set_execution(None)
+        self.coverage = TraceCoverage()
+        if self.trace_browser is not None:
+            self.trace_browser.clear()
         self.running = False
         if self.timer is not None:
             self.timer.stop()
@@ -318,24 +385,52 @@ class AssayPanel(ida_kernwin.PluginForm):
         if widget and ida_kernwin.get_widget_type(widget) == ida_kernwin.BWN_DISASM:
             self.disassembly_view = ida_kernwin.get_widget_title(widget)
 
+    def _cancel_range(self):
+        self.pending_boundaries.clear()
+        self._render_scope()
+        self._render()
+
+    def _boundary_text(self, start, end):
+        lines = []
+        for label, address in (("起点", start), ("终点", end)):
+            if address is None:
+                continue
+            instruction = " ".join(self._instruction(hex(address)).split()) if ida_segment.getseg(address) else ""
+            instruction = instruction.split(" ;", 1)[0]
+            lines.append(f"{label}  {address:#x}  {instruction or '无对应指令'}")
+        return "\n".join(lines)
+
     def _show_pending_boundaries(self):
-        self.range_hint.setVisible(bool(self.pending_boundaries))
-        if self.pending_boundaries:
-            start = self.pending_boundaries.get("start")
-            end = self.pending_boundaries.get("end")
-            self.range_hint.setText(f"待载入  起 {hex(start) if start is not None else '待选'}  "
-                                    f"止 {hex(end) if end is not None else '待选'}")
+        start, end = (self.pending_boundaries.get(name) for name in ("start", "end"))
+        self.source.setText("正在选取范围")
+        self.scope.setToolTip("终点指令不执行。")
+        self.scope.setText(f"起 {hex(start) if start is not None else '待选'}    "
+                           f"止 {hex(end) if end is not None else '待选'}")
+        self.pending_preview.setText(self._boundary_text(start, end))
+        if start is None:
+            title, detail = "待选起点", "在汇编或 F5 中按 Alt+Shift+J 标记起点。"
+        elif end is None:
+            title, detail = "待选终点", "在汇编或 F5 中按 Alt+Shift+K 标记终点。终点指令不执行。"
+        else:
+            title, detail = "范围未载入", "重新标记任一端，或点「范围…」修改地址。"
+        self.status_title.setText(title)
+        self.status_detail.setText(detail)
+        self.status_detail.setToolTip(detail)
 
     def mark_boundary(self, endpoint, address):
-        self.pending_boundaries[endpoint] = address
-        self._show_pending_boundaries()
-        if self.pending_boundaries.keys() != {"start", "end"}:
-            self.footer.setText("再标记另一端即可载入。终点在指令执行前停止。")
+        if self.running:
             return
-        start, end = (self.pending_boundaries[name] for name in ("start", "end"))
-        try:
-            self._load_address_range(start, end)
-        except (OSError, ValueError, RuntimeError) as error:
+        self.pending_boundaries[endpoint] = address
+        error = None
+        if self.pending_boundaries.keys() == {"start", "end"}:
+            try:
+                self._load_address_range(**self.pending_boundaries)
+                return
+            except (OSError, ValueError, RuntimeError) as exc:
+                error = str(exc)
+        self._render_scope()
+        self._render()
+        if error:
             self.show_error(error)
 
     def _load_address_range(self, start, end):
@@ -380,6 +475,7 @@ class AssayPanel(ida_kernwin.PluginForm):
         dialog.exec()
 
     def capture_failed(self, message):
+        self.pending_boundaries.clear()
         self.capture_error = str(message)
         self.running = False
         if self.timer is not None:
@@ -409,17 +505,20 @@ class AssayPanel(ida_kernwin.PluginForm):
 
     def _execute(self, instructions):
         if self.last_result is None:
-            self.tabs.setCurrentWidget(self.trace_table)
+            self.tabs.setCurrentWidget(self.panel_layout.page)
         try:
             if self.recorder is None:
                 case = self.session.case
                 if self.session.extra:
                     case = replace(case, spans=case.spans + self.session.extra)
-                self.recorder = TraceRecorder(case)
+                self.recorder = TraceRecorder(case, decode=trace_decoder(case))
             if self.initial_registers is None:
                 self.initial_registers = self.session.read_trace_registers(self._tracked_names())
+                self.recorder.initial_registers = self.initial_registers
             result = self.session.run(instructions, trace_limit=MAX_TRACE,
-                                      register_trace=self.register_filter or [])
+                                      register_trace=self.register_filter or [],
+                                      capture_arguments=self.trace_arguments.isChecked(),
+                                      capture_stack=self.trace_stack.isChecked())
         except Exception as error:
             self.running = False
             self._render()
@@ -440,6 +539,7 @@ class AssayPanel(ida_kernwin.PluginForm):
             self.show_error(f"写入 Trace 失败  {error}")
             return None
         self.trace.extend(rows)
+        self.coverage.append(rows)
         self._render()
         return result["reason"]
 
@@ -459,7 +559,8 @@ class AssayPanel(ida_kernwin.PluginForm):
             return
         signature = asdict(dialog.signature)
         try:
-            self._replace_session(case, dialog.inputs, signature=signature)
+            self._replace_session(case, dialog.inputs, signature=signature,
+                                  stubs=self.session.stubs, syscalls=self.session.syscalls)
         except Exception as error:
             self.show_error(error)
             return
@@ -471,23 +572,23 @@ class AssayPanel(ida_kernwin.PluginForm):
     def _open_path_solver(self):
         from .ida_path_dialog import PathDialog
 
-        dialog = PathDialog(self.widget, self.session.case, inputs=self.run_inputs)
+        dialog = PathDialog(self.widget, self.session.case, inputs=snapshot_config(self.session))
         dialog.exec()
 
     def _open_stubs(self):
         from .ida_stubs_dialog import StubsDialog
 
-        dialog = StubsDialog(self.widget, self.stubs)
+        dialog = StubsDialog(self.widget, self.session.stubs)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
-        self.stubs = dialog.stubs
         try:
-            self._replace_session(self.session.case, self.run_inputs, signature=self.run_signature)
+            self._replace_session(self.session.case, self.run_inputs, signature=self.run_signature,
+                                  stubs=dialog.stubs, syscalls=self.session.syscalls)
         except Exception as error:
             self.show_error(error)
             return
         self._render()
-        self.footer.setText(f"已应用 {len(self.stubs)} 个外部调用桩。运行或单步将从选定入口开始。")
+        self.footer.setText(f"已应用 {len(self.session.stubs)} 个外部调用桩。运行或单步将从选定入口开始。")
 
     def _open_model(self):
         from .ida_model_dialog import ModelDialog
@@ -548,7 +649,7 @@ class AssayPanel(ida_kernwin.PluginForm):
     def _open_angr(self):
         from .ida_angr_dialog import AngrDialog
 
-        dialog = AngrDialog(self.widget, self.session.case, inputs=self.run_inputs)
+        dialog = AngrDialog(self.widget, self.session.case, inputs=snapshot_config(self.session))
         dialog.exec()
 
     def _verification_buffer_details(self):
@@ -591,6 +692,7 @@ class AssayPanel(ida_kernwin.PluginForm):
         self._show_configured_scope()
 
     def _show_configured_scope(self):
+        self.pending_boundaries.clear()
         self.capture_error = None
         self.from_pseudocode = False
         self.primary_code = {(span.start, span.end) for span in self.session.case.spans if span.kind == "code"}
@@ -600,14 +702,12 @@ class AssayPanel(ida_kernwin.PluginForm):
 
     def _open_verification(self):
         from .ida_verification_dialog import VerificationDialog
-        from .verification import snapshot_config
 
         VerificationDialog(self.widget, snapshot_config(self.session),
                            buffer_details=self._verification_buffer_details()).exec()
 
     def _open_batch_verification(self):
         from .ida_batch_verification_dialog import BatchVerificationDialog
-        from .verification import snapshot_config
 
         BatchVerificationDialog(self.widget, snapshot_config(self.session),
                                 buffer_details=self._verification_buffer_details()).exec()
@@ -640,7 +740,7 @@ class AssayPanel(ida_kernwin.PluginForm):
     def _open_regression(self):
         from .ida_regression_dialog import RegressionDialog
 
-        dialog = RegressionDialog(self.widget, self.session.case, inputs=self.run_inputs)
+        dialog = RegressionDialog(self.widget, self.session.case, inputs=snapshot_config(self.session))
         dialog.exec()
 
     def _open_integer_goal(self):
@@ -694,9 +794,19 @@ class AssayPanel(ida_kernwin.PluginForm):
             ida_kernwin.jumpto(ea)
 
     def _jump_trace(self, row, _column):
+        if self.trace_browser.expand(row):
+            return
         item = self.trace_table.item(row, 0)
         if item is not None:
-            ida_kernwin.jumpto(int(item.text(), 16))
+            self._jump_assembly(int(item.text(), 16))
+
+    def _jump_assembly(self, address):
+        if not ida_segment.getseg(address):
+            return False
+        assembly = ida_kernwin.find_widget(self.disassembly_view or "IDA View-A")
+        if assembly:
+            ida_kernwin.activate_widget(assembly, True)
+        return ida_kernwin.jumpto(address)
 
     def _jump_scope(self, row, _column):
         item = self.scope_table.item(row, 1)
@@ -704,10 +814,78 @@ class AssayPanel(ida_kernwin.PluginForm):
         if address is not None:
             ida_kernwin.jumpto(int(address, 16))
 
-    def _open_scope_pseudocode(self):
+    def _show_execution(self):
+        active = (self.execution_marks.isChecked() and not self.running
+                  and not self.pending_boundaries and not self.capture_error)
+        self.scope_highlight.set_execution(self.coverage if active else None)
+
+    def _jump_event(self, event):
+        self.coverage.focus(event, self.coverage.divergence)
+        self._show_execution()
+        self._jump_pseudocode(int(event["address"], 16))
+
+    def show_line_trace(self, addresses):
+        if not addresses:
+            self.show_error("这行没有可单独定位的指令。请从汇编行查看。")
+            return
+        self.tabs.setCurrentWidget(self.panel_layout.page)
+        self.trace_browser.show_addresses(addresses)
+        self.footer.setText(f"已按本行的 {len(addresses)} 个指令地址筛选，保留原始序号。")
+
+    def show_stack_trace(self, name, offset, size):
+        from .trace_stack import stack_location
+
+        if self.session.case.debugger_stack is not None:
+            self.show_error("调试器快照不记录栈变量。可查看本行执行轨迹。")
+            return
+        if not self.trace_stack.isChecked():
+            self.show_error("本次未记录仿真栈。重置后可在「工具 → 轨迹」开启并复跑。")
+            return
+        location = stack_location(offset)
+        self.trace_browser.show_filter(f"{location}/{size}")
+        self.tabs.setCurrentWidget(self.panel_layout.page)
+        self.footer.setText(f"{name}  ·  {location}  ·  {size} B，栈槽可能被复用。")
+
+    def show_variable_trace(self, name, register, argument):
+        from .trace_source import parent_register
+
+        if argument is not None:
+            if not self.trace_arguments.isChecked():
+                self.show_error("本次未记录参数访存。重置后可在「工具 → 轨迹」开启并复跑。")
+                return
+            self.trace_browser.show_filter(f"arg{argument}")
+            note = f"{name}  ·  参数 {argument} 的初始缓冲区读写"
+        elif register:
+            tracked = parent_register(self.session.case.arch, register)
+            if tracked not in self._tracked_names():
+                self.show_error(f"本次没有记录 {tracked.upper()}。请核对「工具 → 轨迹 → 选择寄存器」。")
+                return
+            self.trace_browser.show_filter(register=tracked)
+            initial = self.initial_registers.get(tracked, "未知")
+            note = f"{name}  ·  {tracked.upper()} 初值 {initial}，变化可能含寄存器复用。"
+        else:
+            self.show_error(f"{name} 无法映射到单个存储位置。可查看本行执行轨迹。")
+            return
+        self.tabs.setCurrentWidget(self.panel_layout.page)
+        self.footer.setText(note)
+
+    def _jump_pseudocode(self, address):
+        view = self._open_scope_pseudocode(address)
+        if view and self.scope_highlight.show_pseudocode(view, address=address):
+            self.footer.setText(f"已定位 {address:#x} 对应的伪代码。")
+            return
+        if self._jump_assembly(address):
+            self.footer.setText(f"{address:#x} 没有可定位的伪代码行，已跳到汇编。")
+        else:
+            self.show_error(f"当前数据库无法定位指令 {address:#x}。")
+
+    def _open_scope_pseudocode(self, address=None):
         import ida_hexrays
 
-        entry = ida_funcs.get_func_start(self.session.case.start)
+        address = self.session.case.start if address is None else address
+        if not ida_funcs.get_func(address):
+            return None
+        entry = ida_funcs.get_func_start(address)
         if not ida_hexrays.init_hexrays_plugin() or not ida_hexrays.is_decompiler_usable():
             self.show_error("当前数据库的 Hex-Rays 反编译器不可用。")
             return
@@ -724,6 +902,15 @@ class AssayPanel(ida_kernwin.PluginForm):
             self.footer.setText("这段指令没有可标出的伪代码行。双击范围表中的代码行可查看反汇编。")
 
     def _layout_header(self, inline):
+        direction = QtWidgets.QBoxLayout.Direction
+        for layout in (self.status_layout, self.scope_summary):
+            layout.setDirection(direction.LeftToRight if inline else direction.TopToBottom)
+            layout.setSpacing(10 if inline else 3)
+        self.status_layout.setStretch(1, int(inline))
+        if inline:
+            self.status_layout.addWidget(self.footer, 1)
+        else:
+            self.widget.layout().addWidget(self.footer)
         for widget in (self.source, self.scope, self.controls):
             self.header.removeWidget(widget)
         self.header.setColumnStretch(1, int(inline))
@@ -749,7 +936,6 @@ class AssayPanel(ida_kernwin.PluginForm):
         assembly_name = ida_kernwin.get_widget_title(assembly)
         pseudocode_name = ida_kernwin.get_widget_title(view.ct)
         code_width = max(360, (self.widget.window().width() - (0 if bottom else 330)) // 2)
-        self._layout_header(bottom)
         if bottom:
             panel_docked = ida_kernwin.set_dock_pos(PRODUCT_NAME, assembly_name, ida_kernwin.DP_BOTTOM, 0, 0, 0, 230)
         code_docked = ida_kernwin.set_dock_pos(pseudocode_name, assembly_name, ida_kernwin.DP_RIGHT, 0, 0, code_width, 0)
@@ -812,18 +998,13 @@ class AssayPanel(ida_kernwin.PluginForm):
     def _export_run_config(self):
         from .ida_signature import detect_signature
         from .run_config import export_config
-
-        case = self.session.case
-        inputs = self.run_inputs
-        signature = self.run_signature or asdict(detect_signature(case))
         from .stubs import stubs_to_json
 
-        stubs = stubs_to_json(self.stubs)
-        if inputs is None:
-            return export_config(case, signature=signature, stubs=stubs)
-        return export_config(case, args=inputs.args, registers=inputs.registers,
-                             buffers=inputs.buffers, signature=signature, checkpoints=self.session.checkpoints,
-                             stubs=stubs)
+        config = snapshot_config(self.session)
+        signature = self.run_signature or asdict(detect_signature(config.case))
+        return export_config(config.case, args=config.args, registers=config.registers,
+                             buffers=config.buffers, signature=signature, checkpoints=config.checkpoints,
+                             stubs=stubs_to_json(config.stubs), syscalls=config.syscalls)
 
     def _comparison_target(self):
         case = self.session.case
@@ -833,11 +1014,49 @@ class AssayPanel(ida_kernwin.PluginForm):
         return {"arch": case.arch, "abi": case.abi, "start": hex(case.start), "end": hex(case.end),
                 "capture_mode": "selection" if case.is_selection else "function", "code_ranges": spans}
 
-    def _choose_comparisons(self, parent, *, multiple=False):
+    def _choose_comparisons(self, parent, *, multiple=False, compare_count=None):
         from .ida_comparison_dialog import ComparisonHistoryDialog
 
-        dialog = ComparisonHistoryDialog(parent, self._comparison_target(), multiple=multiple)
+        dialog = ComparisonHistoryDialog(parent, self._comparison_target(), multiple=multiple,
+                                         compare_count=compare_count)
         return list(dialog.selected.values()) if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted else []
+
+    def _compare_runs(self, *, current):
+        from .ida_comparison_dialog import TraceDifferenceDialog
+        from .trace_query import create_trace_path
+
+        count = 1 if current else 2
+        selected = self._choose_comparisons(self.widget, multiple=not current, compare_count=count)
+        if len(selected) != count:
+            return
+        snapshot = None
+        try:
+            if current:
+                trace_id, path = create_trace_path()
+                self._write_trace_snapshot(path)
+                snapshot = path
+                selected.append({"label": "本次运行", "trace_id": trace_id})
+            dialog = TraceDifferenceDialog(self.widget, *selected)
+            dialog.exec()
+            if dialog.destination is not None:
+                address, pseudo = dialog.destination
+                if pseudo:
+                    if current and dialog.report["evidence"]["code"]["status"] == "equal":
+                        self.coverage.focus(divergence=dialog.flow_divergence, observations=dialog.observations)
+                    else:
+                        self.coverage.focus()
+                    self._show_execution()
+                    self._jump_pseudocode(address)
+                elif not self._jump_assembly(address):
+                    self.show_error(f"当前数据库无法定位指令 {address:#x}。")
+        except (OSError, ValueError, RuntimeError) as error:
+            self.show_error(f"轨迹对比失败。{error}")
+        finally:
+            if snapshot is not None:
+                try:
+                    snapshot.unlink(missing_ok=True)
+                except OSError as error:
+                    self.show_error(f"临时轨迹未清除。{error}")
 
     def _choose_comparison_paths(self, parent):
         from .trace_query import comparison_trace_path
@@ -913,7 +1132,8 @@ class AssayPanel(ida_kernwin.PluginForm):
                       if parameter.is_pointer and value in buffers)
         overrides = parameters if signature.get("status") == "manual" and parameters else None
         self._replace_session(saved.case, RunInputs(saved.args, saved.registers, saved.buffers, links, overrides,
-                                                    checkpoints=saved.checkpoints), signature=saved.signature)
+                                                    checkpoints=saved.checkpoints), signature=saved.signature,
+                              stubs=saved.stubs, syscalls=saved.syscalls)
 
     def _tracked_names(self):
         if self.register_filter:
@@ -991,23 +1211,33 @@ class AssayPanel(ida_kernwin.PluginForm):
     def _write_trace_snapshot(self, path, *, provenance=None):
         names = self._tracked_names()
         result = self.last_result
+        arguments = self.trace_arguments.isChecked() and bool(self.session.argument_buffers)
         return self.recorder.save(path, register_names=names, status=result["reason"],
                                   pc=result["pc"], detail=result["detail"],
                                   initial_registers=self.initial_registers,
                                   final_registers=self.session.read_trace_registers(names),
-                                  stop_summary=result.get("stop"), provenance=provenance)
+                                  stop_summary=result.get("stop"), provenance=provenance,
+                                  recording={"mode": "registers", "memory": arguments, "arguments": arguments,
+                                             "stack": self.trace_stack.isChecked()
+                                             and self.session.case.debugger_stack is None})
 
     def _render(self):
         session = self.session
-        available = session is not None and self.capture_error is None
+        pending = bool(self.pending_boundaries)
+        available = session is not None and self.capture_error is None and not pending
         ready = available and session.reason in CONTINUABLE
         self.run_button.setText("暂停" if self.running else "运行")
         self.run_button.setEnabled(ready or self.running)
         self.range_button.setEnabled(not self.running)
-        self._show_pending_boundaries()
+        self.cancel_range.setVisible(pending)
+        self.pending_preview.setVisible(pending)
+        self.tabs.setVisible(not pending)
         self.step_button.setEnabled(ready and not self.running)
         self.reset_button.setEnabled(available and not self.running)
         self.inputs_button.setEnabled(available and not self.running)
+        for action in (self.stubs_button, self.branches_button, self.model_button,
+                       self.branch_solve_button, self.fuzz_button):
+            action.setEnabled(available and not self.running)
         self.snapshot_button.setEnabled(not self.running)
         self.verify_button.setEnabled(available and not self.running)
         self.verify_batch_button.setEnabled(available and not self.running)
@@ -1025,19 +1255,29 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.export_button.setEnabled(available)
         self.config_button.setEnabled(available and not self.running)
         self.trace_register_button.setEnabled(available and self.last_result is None)
+        self.trace_arguments.setEnabled(available and self.last_result is None)
+        self.trace_stack.setVisible(not available or self.session.case.debugger_stack is None)
+        self.trace_stack.setEnabled(available and self.last_result is None)
         can_save_trace = bool(self.recorder and self.recorder.retained) and not self.running
         self.trace_save_button.setEnabled(can_save_trace)
         self.trace_copy_button.setEnabled(can_save_trace)
         self.keep_run.setEnabled(available and can_save_trace)
+        self.compare_current.setEnabled(available and can_save_trace)
+        self.compare_saved.setEnabled(available and not self.running)
         self.replay_run.setEnabled(available and not self.running)
         self.comparison_menu.setEnabled(not self.running)
-        self.jump_button.setVisible(self._stop_ea() is not None and not self.running)
-        target = self._target_ea() if available else None
+        self.jump_button.setVisible(available and not self.running and self._stop_ea() is not None)
+        target = self._target_ea() if available and not self.running else None
         self.include_button.setVisible(target is not None)
-        self.trace_table.setRowCount(0)
-        self.register_table.setRowCount(0)
+        stop = (self.last_result or {}).get("stop") or {}
+        self.stub_shortcut.setVisible(available and not self.running and stop.get("reason") == "outside_code"
+                                      and bool(stop.get("import")))
         self.footer.clear()
         self.footer.setToolTip("")
+        if pending:
+            self._show_pending_boundaries()
+            return
+        self.register_table.setRowCount(0)
         if session is None:
             self.source.setText("未载入指令")
             self.scope.clear()
@@ -1049,15 +1289,20 @@ class AssayPanel(ida_kernwin.PluginForm):
         title_prefix = "上次载入  " if self.capture_error else ""
         source = "调试停点" if case.debugger_stack is not None else ("指令范围" if case.is_selection else f"函数 {case.name}")
         self.source.setText(title_prefix + source)
-        self.scope.setText(f"[{case.start:#x}, {case.end:#x})   {case.arch}")
+        bounds = f"起 {case.start:#x}   止 {case.end:#x}" if case.is_selection else f"入口 {case.start:#x}"
+        self.scope.setText(f"{bounds}   {case.arch}")
+        self.scope.setToolTip("终点指令不执行。完整函数可能包含多个不连续的代码区间。")
         result = self.last_result
+        current = stop_address(result) if result and available and not self.running else None
+        self.scope_highlight.set_current(current)
+        self._show_execution()
         self.jump_button.setText("跳到分支" if result and outside_target(result) is not None else "跳到停点")
         if self.capture_error:
             title, detail = "新选区未载入", self.capture_error
         elif self.running:
             title, detail = "运行中", "执行轨迹正在写入磁盘。点击暂停可查看或保存。"
         elif result is None:
-            title, detail = "已载入", "可通过运行参数准备输入，也可以直接运行或单步。"
+            title, detail = "已载入", "点「参数…」准备输入，或直接运行、单步。"
             inputs = self.run_inputs
             if inputs is not None:
                 detail = (f"已准备 {len(inputs.args)} 个参数、{len(inputs.registers)} 个初始寄存器"
@@ -1086,13 +1331,18 @@ class AssayPanel(ida_kernwin.PluginForm):
         self.status_detail.setToolTip(detail)
         self._render_tables(session, result)
         if self.recorder and self.recorder.retained:
-            text = f"显示最近 {len(self.trace)} 条，已记录 {self.recorder.retained} 条。"
+            text = f"已记录 {self.recorder.retained} 条指令。"
             if self.recorder.omitted:
                 text += f"本次执行有 {self.recorder.omitted} 条未捕获。"
             self.footer.setText(text)
 
     def _render_scope(self):
         self.scope_table.setRowCount(0)
+        self.boundary_preview.hide()
+        if self.pending_boundaries:
+            self.scope_highlight.set_execution(None)
+            self.scope_highlight.set_spans((), **self.pending_boundaries)
+            return
         if self.session is None:
             self.scope_highlight.clear()
             self.scope_note.setText("在反汇编中选中指令，然后按 Alt+Shift+U。")
@@ -1100,8 +1350,15 @@ class AssayPanel(ida_kernwin.PluginForm):
         case = self.session.case
         visible_spans = [span for span in case.spans if ida_segment.getseg(span.start)]
         function_entry = None if case.is_selection or not any(span.start == case.start for span in visible_spans) else case.start
-        highlighting = self.scope_highlight.set_spans(visible_spans if not self.capture_error else (),
-                                                      function_entry=function_entry)
+        if self.capture_error:
+            self.scope_highlight.clear()
+            highlighting = False
+        else:
+            highlighting = self.scope_highlight.set_spans(
+                visible_spans, function_entry=function_entry,
+                start=case.start if ida_segment.getseg(case.start) else None,
+                end=case.end if case.is_selection and ida_segment.getseg(case.end) else None,
+                current=stop_address(self.last_result) if self.last_result and not self.running else None)
         code = sorted((span for span in case.spans if span.kind == "code"), key=lambda span: span.start)
         data = sorted((span for span in case.spans if span.kind != "code"), key=lambda span: span.start)
         buffers = self.session.extra
@@ -1113,6 +1370,8 @@ class AssayPanel(ida_kernwin.PluginForm):
             mode = f"从调试停点 {case.start:#x} 复跑。"
         elif case.is_selection:
             mode = "已载入指令范围。"
+            self.boundary_preview.setText(self._boundary_text(case.start, case.end))
+            self.boundary_preview.show()
         else:
             mode = "按 IDA 识别的函数块载入。"
         total = sum(len(span.data) for span in code)
@@ -1132,6 +1391,7 @@ class AssayPanel(ida_kernwin.PluginForm):
             values = (kind, hex(span.start), hex(span.end), f"{len(span.data):,} B", name)
             for column, value in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(value)
+                item.setToolTip(f"{name or kind}   {span.start:#x} – {span.end:#x}   {len(span.data):,} B")
                 if column in (1, 2, 3):
                     item.setFont(self.mono)
                 if column == 1 and in_idb and ida_segment.getseg(span.start):
@@ -1139,22 +1399,7 @@ class AssayPanel(ida_kernwin.PluginForm):
                 self.scope_table.setItem(row, column, item)
 
     def _render_tables(self, session, result):
-        rows = list(self.trace)
-        self.trace_table.setRowCount(len(rows))
-        for row, event in enumerate(rows):
-            instruction = event["disassembly"]
-            changes = [f"{name.upper()}  {values['before']} → {values['after']}"
-                       for name, values in event["changes"].items()]
-            status = TRACE_STATUS.get(event["status"], "")
-            for column, text in enumerate((event["address"], instruction, event["next_pc"],
-                                           "   ".join(changes) or "—")):
-                item = QtWidgets.QTableWidgetItem(text)
-                item.setFont(self.mono)
-                item.setToolTip("\n".join([*changes, status]).strip() if column == 3 else text)
-                if status and column == 3:
-                    item.setText(f"{text}  [{status}]")
-                self.trace_table.setItem(row, column, item)
-        self.trace_table.scrollToBottom()
+        self.trace_browser.sync(self.recorder, self.trace, self._tracked_names(), self.running)
 
         registers = session.read_registers()
         extra = [name for name in self._tracked_names() if name not in registers]

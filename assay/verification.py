@@ -11,6 +11,7 @@ from .stop_info import TERMINAL_STOPS
 
 OUTCOMES = TERMINAL_STOPS | {"success", "failure"}
 MAX_OUTPUTS = 8
+MAX_AVOID = 64
 MAX_OUTPUT_SIZE = 256
 MAX_BATCH_CASES = 16
 DEFAULT_BATCH_INSTRUCTIONS = 20_000
@@ -60,20 +61,42 @@ def _expected_return(config: RunConfig, expect: str, expected_return: int | str 
     return hex(number(expected_return)) if expected_return is not None else None
 
 
+def replay_exclusions(case, avoid, goal=None) -> list[int]:
+    """Validate exclusions before starting a search or its independent replay."""
+    addresses = list(dict.fromkeys(number(item) for item in avoid or ()))
+    if len(addresses) > MAX_AVOID:
+        raise ValueError(f"避开地址最多 {MAX_AVOID} 个。")
+    if goal in addresses:
+        raise ValueError("目标地址同时出现在避开地址中。")
+    for address in addresses:
+        if not any(span.kind == "code" and span.start <= address < span.end for span in case.spans):
+            raise ValueError(f"避开地址 {address:#x} 不在已捕获代码中。")
+    return addresses
+
+
 def verify_fixed_input(config: RunConfig, *, expect: str, expected_return: int | str | None = None,
                        outputs: list[dict] | None = None, instructions: int = 10_000,
-                       timeout_ms: int = 250) -> dict:
-    """Replay fixed initial inputs and check one outcome and optional output bytes."""
+                       timeout_ms: int = 250, avoid=()) -> dict:
+    """Replay fixed initial inputs and check one outcome and optional output bytes.
+
+    avoid lists instruction addresses the run must not reach. Reaching one fails the replay even
+    when the expected outcome would have followed, so a path condition that forbids an address
+    is checked by the replay itself and not only by the solver that produced the inputs.
+    """
     wanted_return = _expected_return(config, expect, expected_return)
     if (type(instructions) is not int or not 1 <= instructions <= MAX_STEPS
             or type(timeout_ms) is not int or not 1 <= timeout_ms <= MAX_TIMEOUT_MS):
         raise ValueError(f"执行预算须为 1 至 {MAX_STEPS} 条指令、1 至 {MAX_TIMEOUT_MS} 毫秒。")
     requests = _output_requests(config, outputs)
+    goal = config.case.end if expect == "range_end" else config.checkpoints.get(expect)
+    avoided = replay_exclusions(config.case, avoid, goal)
 
     replay = Session(config.case, config.buffers, config.registers, args=config.args, stubs=config.stubs,
                      syscalls=config.syscalls)
     if expect in {"success", "failure"}:
         replay.set_checkpoints(config.checkpoints)
+    if avoided:
+        replay.configure(avoided, [])
     raw = replay.run(instructions, timeout_ms, trace_limit=0)
     stop = raw["stop"]
     reason = stop["reason"]
@@ -82,6 +105,11 @@ def verify_fixed_input(config: RunConfig, *, expect: str, expected_return: int |
               "expect": {"outcome": expect, "return_value": wanted_return}, "observed": observed,
               "initial_setup": describe_session_setup(replay),
               "stop": stop, "instructions_dispatched": raw["instructions_dispatched"], "outputs": [], "differences": []}
+    if reason == "breakpoint" and replay.pc in avoided:
+        report["observed"] = "avoided"
+        report["differences"].append({"field": "avoid", "expected": "not reached", "actual": hex(replay.pc)})
+        report["status"] = "failed"
+        return report
     if observed is None:
         report["status"] = "budget_exhausted" if reason in {"timeout", "instruction_limit"} else "blocked"
         return report

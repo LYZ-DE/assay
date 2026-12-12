@@ -3,6 +3,17 @@
 from .case import number
 
 
+def replay_notes(report: dict) -> list[str]:
+    """Explain verification gaps consistently across the three candidate dialogs."""
+    notes = list(report.get("environment_warnings", ()))
+    for item in report.get("differences") or ():
+        if item.get("field") == "avoid":
+            notes.append(f"复跑先到达避开地址 {item['actual']}，候选未通过验证。")
+        else:
+            notes.append(f"差异 {item}")
+    return notes
+
+
 def annotate_ida_stop(result: dict) -> dict:
     """Add current IDB context to blocked stops without changing engine evidence."""
     stop = result.get("stop", {})

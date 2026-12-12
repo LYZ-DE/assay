@@ -7,12 +7,13 @@ the same initial state with the candidate bytes written into the configured buff
 
 from dataclasses import replace
 
+from .angr_runner import environment_notes
 from .case import number
 from .engine import ACCESS_CHUNK, MAX_STEPS, MAX_TIMEOUT_MS, Session
 from .models import Model
 from .run_config import RunConfig, load_config, with_stubs, with_syscalls
 from .stubs import stubs_to_json
-from .verification import verify_fixed_input
+from .verification import replay_exclusions, verify_fixed_input
 
 
 STATUSES = ("verified", "candidate_pending", "no_solution", "missing_state", "budget_exhausted", "blocked")
@@ -26,7 +27,7 @@ def solve_path_config(config_id: str, spec: dict, stubs=None) -> dict:
     case = replace(config.case, spans=config.case.spans + config.buffers)
     return {**invoke_path(case, spec, args=list(config.args), registers=config.registers,
                           stubs=stubs_to_json(config.stubs)),
-            "config_id": config_id}
+            "config_id": config_id, **environment_notes(config)}
 
 
 def run_angr_config(config_id: str, **options) -> dict:
@@ -39,7 +40,7 @@ def run_angr_config(config_id: str, **options) -> dict:
     options["registers"] = {**config.registers, **(options.get("registers") or {})}
     options["stubs"] = stubs_to_json(config.stubs)
     case = replace(config.case, spans=config.case.spans + config.buffers)
-    return {**invoke(case, **options), "config_id": config_id}
+    return {**invoke(case, **options), "config_id": config_id, **environment_notes(config)}
 
 
 def run_angr_case(document: dict, **options) -> dict:
@@ -56,8 +57,8 @@ def run_regression_config(config_id: str, suite: dict, **limits) -> dict:
 
     config = load_config(config_id)
     result = invoke_regression(config.case, suite, buffers=config.buffers, registers=config.registers,
-                               default_args=config.args, **limits)
-    return {**result, "config_id": config_id}
+                               default_args=config.args, stubs=stubs_to_json(config.stubs), **limits)
+    return {**result, "config_id": config_id, **environment_notes(config)}
 
 
 def run_regression_case(document: dict, suite: dict, **limits) -> dict:
@@ -107,13 +108,20 @@ def _apply_inputs(config: RunConfig, inputs: list[dict]) -> RunConfig:
 
 
 def _replay(config: RunConfig, model: Model) -> dict:
-    """Replay the candidate with the fixed-input verification service."""
+    """Replay the candidate with the fixed-input verification service.
+
+    The replay has to reach the goal without passing an address the model avoids, so the avoided
+    addresses are checked as well; a candidate that only reaches the goal through one of them
+    stays pending.
+    """
     instructions = min(model.instructions, MAX_STEPS)
     timeout_ms = min(model.timeout_ms, MAX_TIMEOUT_MS)
     if model.find == config.case.end:
-        return verify_fixed_input(config, expect="range_end", instructions=instructions, timeout_ms=timeout_ms)
+        return verify_fixed_input(config, expect="range_end", instructions=instructions, timeout_ms=timeout_ms,
+                                  avoid=model.avoid)
     prepared = replace(config, checkpoints={"success": model.find})
-    return verify_fixed_input(prepared, expect="success", instructions=instructions, timeout_ms=timeout_ms)
+    return verify_fixed_input(prepared, expect="success", instructions=instructions, timeout_ms=timeout_ms,
+                              avoid=model.avoid)
 
 
 def solve_model(config: RunConfig, model: Model, stubs=None, syscalls=None) -> dict:
@@ -127,7 +135,8 @@ def solve_model(config: RunConfig, model: Model, stubs=None, syscalls=None) -> d
     target = {"name": config.case.name, "entry": hex(config.case.start),
               "stop_address": hex(config.case.end)}
     report = {"version": 1, "model": model.describe(), "target": target, "status": "missing_state",
-              "solver": None, "pins": None, "candidate": None, "replay": None, "differences": []}
+              "solver": None, "pins": None, "candidate": None, "replay": None, "differences": [],
+              **environment_notes(config)}
     if not model.fields:
         report["detail"] = "模型没有声明待求解字段。"
         return report
@@ -225,8 +234,9 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
     code = [(span.start, span.end) for span in config.case.spans if span.kind == "code"]
     if goal != config.case.end and not any(start <= goal < end for start, end in code):
         raise ValueError(f"目标地址 {goal:#x} 不在已捕获代码中。")
+    avoided = replay_exclusions(config.case, avoid, goal)
     merged = replace(config.case, spans=config.case.spans + config.buffers)
-    spec = {"find": hex(goal), "avoid": [hex(number(item)) for item in avoid],
+    spec = {"find": hex(goal), "avoid": [hex(item) for item in avoided],
             "chunk_size": chunk_size, "max_chunks": max_chunks,
             "instructions": instructions, "timeout_ms": timeout_ms,
             "stub_inputs": bool(stub_inputs)}
@@ -234,7 +244,7 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
                                        "stop_address": hex(config.case.end)},
               "find": hex(goal), "avoid": spec["avoid"], "status": "missing_state", "scope": scope,
               "fields": [], "symbolized": None, "discovery": None, "pins": None, "baseline": None,
-              "replay": None, "differences": []}
+              "replay": None, "differences": [], **environment_notes(config)}
     if scope == "accessed":
         regions, stop = _accessed_regions(config, instructions, timeout_ms)
         spec["regions"] = [list(item) for item in regions]
@@ -295,7 +305,8 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
     prepared = _apply_inputs(config, [{"address": item["address"], "hex": item["hex"]} for item in writable])
     if stub_candidates:
         prepared = with_stubs(prepared, stubs_to_json(_stubs_with_candidates(config.stubs, stub_candidates)))
-    limits = {"instructions": min(instructions, MAX_STEPS), "timeout_ms": min(timeout_ms, MAX_TIMEOUT_MS)}
+    limits = {"instructions": min(instructions, MAX_STEPS), "timeout_ms": min(timeout_ms, MAX_TIMEOUT_MS),
+              "avoid": avoided}
     if goal == config.case.end:
         replay = verify_fixed_input(prepared, expect="range_end", **limits)
     else:
@@ -306,14 +317,21 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
     return report
 
 
-def _branch_run(config: RunConfig, address: int, expected: int | None, instructions: int, timeout_ms: int) -> dict:
-    """Run the configuration once and report which side the branch at address took."""
+def _branch_run(config: RunConfig, address: int, expected: int | None, instructions: int, timeout_ms: int,
+                avoid=()) -> dict:
+    """Run the configuration once and report which side the branch at address took.
+
+    avoid lists addresses the run must not reach; reaching one leaves the branch unobserved.
+    """
     session = Session(config.case, config.buffers, config.registers, args=config.args, stubs=config.stubs,
                       syscalls=config.syscalls)
     if expected is None:
         session.set_watched_branches([address])
     else:
         session.set_branch_assertions({address: expected})
+    if avoid:
+        # The range boundary is already terminal and cannot be a code breakpoint.
+        session.configure([pc for pc in avoid if pc != config.case.end], [])
     result = session.run(instructions, timeout_ms, 0)
     observed = next((item for item in result["branches"] if item["address"] == hex(address)), None)
     return {"stop": result["stop"], "branches": result["branches"], "observed": observed}
@@ -339,7 +357,7 @@ def solve_branch(config: RunConfig, model: Model, address, *, other=None, stubs=
                          "stop_address": hex(config.case.end)},
               "status": "missing_state", "branch": {"address": hex(address)}, "baseline": None,
               "solver": None, "diagnostics": None, "pins": None, "candidate": None, "replay": None,
-              "differences": []}
+              "differences": [], **environment_notes(config)}
     baseline = _branch_run(config, address, None, instructions, timeout_ms)
     report["baseline"] = baseline
     if baseline["observed"] is None:
@@ -364,7 +382,12 @@ def solve_branch(config: RunConfig, model: Model, address, *, other=None, stubs=
     report["branch"]["other"] = hex(other)
     request = model.request()
     request["find"] = hex(other)
-    request["avoid"] = [item for item in request["avoid"] if item != hex(other)] + [hex(taken)]
+    if other in model.avoid:
+        report["status"] = "blocked"
+        report["detail"] = f"目标分支 {other:#x} 同时被列为避开地址。"
+        return report
+    if taken not in model.avoid:
+        request["avoid"].append(hex(taken))
     merged = replace(config.case, spans=config.case.spans + config.buffers)
     try:
         solved = invoke_path(merged, request, args=list(config.args), registers=config.registers,
@@ -391,10 +414,14 @@ def solve_branch(config: RunConfig, model: Model, address, *, other=None, stubs=
         return report
     report["candidate"] = [{"name": item["name"], "address": item["address"], "hex": item["hex"]}
                            for item in inputs]
-    replay = _branch_run(_apply_inputs(config, inputs), address, other, instructions, timeout_ms)
+    replay = _branch_run(_apply_inputs(config, inputs), address, other, instructions, timeout_ms,
+                         avoid=[number(item) for item in request["avoid"]])
     report["replay"] = replay
     if replay["observed"] is not None and replay["observed"]["matched"]:
         report["status"] = "verified"
+    elif replay["observed"] is None and replay["stop"]["reason"] == "breakpoint":
+        report["status"] = "candidate_pending"
+        report["differences"] = [{"field": "avoid", "expected": "not reached", "actual": replay["stop"]["pc"]}]
     else:
         report["status"] = "candidate_pending"
         report["differences"] = [{"field": "branch", "address": hex(address), "expected": hex(other),

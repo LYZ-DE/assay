@@ -14,6 +14,13 @@ class AngrTimeout(RuntimeError):
     """The angr interpreter did not answer within the time the caller allowed."""
 
 
+def environment_notes(config) -> dict:
+    """Report saved Unicorn options that cannot be applied by angr."""
+    if getattr(config, "syscalls", None) is None:
+        return {}
+    return {"environment_warnings": ["angr 未使用运行配置中的 Unicorn 系统调用模型。"]}
+
+
 def command() -> tuple[str, list[str], Path]:
     native_dll = getattr(__loader__, "assay_dll", None)
     package = None if native_dll else Path(__file__).resolve().parent

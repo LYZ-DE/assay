@@ -11,7 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.5.3"
+VERSION = "0.15.0"
 FILENAME = "assay.dll"
 
 

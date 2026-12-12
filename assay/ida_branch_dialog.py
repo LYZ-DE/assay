@@ -6,6 +6,7 @@ from PySide6 import QtCore, QtWidgets
 
 from .branches import observed_branches
 from .case import number
+from .ida_present import replay_notes
 from .model_solver import solve_branch
 from .models import list_models, parse_model
 from .run_config import load_config
@@ -235,6 +236,5 @@ def render_branch_report(report: dict) -> str:
     replay = report.get("replay")
     if replay and replay.get("observed"):
         lines.append(f"复跑走向 {replay['observed']['actual']}  匹配 {replay['observed']['matched']}")
-    for item in report.get("differences") or []:
-        lines.append(f"差异 {item}")
+    lines.extend(replay_notes(report))
     return "\n".join(lines)

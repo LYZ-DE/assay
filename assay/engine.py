@@ -97,7 +97,8 @@ def merge_ranges(spans: list[Span]) -> list[tuple[int, int]]:
 
 class _RegisterTrace:
     def __init__(self, inline: dict[str, int], saved: dict[str, int], limit: int,
-                 sink: Callable[[dict], None] | None, capture_memory: bool):
+                 sink: Callable[[dict], None] | None, capture_memory: bool, capture_arguments: bool,
+                 capture_stack: bool):
         selected = inline | saved
         self.names = tuple(selected)
         self.ids = tuple(selected.values())
@@ -106,6 +107,8 @@ class _RegisterTrace:
         self.events = deque(maxlen=limit)
         self.sink = sink
         self.capture_memory = capture_memory
+        self.capture_arguments = capture_arguments
+        self.capture_stack = capture_stack
         self.count = 0
         self.pending = None
         self.memory = []
@@ -117,11 +120,16 @@ class _RegisterTrace:
     def start(self, address: int, size: int, values: tuple[int, ...]) -> None:
         self.pending = (address, size, values)
 
-    def access(self, kind: str, address: int, size: int, value: int | None) -> None:
+    def access(self, kind: str, address: int, size: int, value: int | None, argument=None,
+               stack_offset=None) -> None:
         if len(self.memory) == MAX_MEMORY_EVENTS_PER_INSTRUCTION:
             self.memory_omitted += 1
             return
         item = {"kind": kind, "address": hex(address), "size": size}
+        if argument is not None:
+            item["argument"], item["offset"] = argument
+        elif stack_offset is not None:
+            item["stack_offset"] = stack_offset
         if value is not None:
             item["value"] = hex(value)
         self.memory.append(item)
@@ -134,19 +142,23 @@ class _RegisterTrace:
         row = {"address": hex(address), "size": size, "next_pc": hex(next_pc), "status": status}
         changes = {name: {"before": hex(old), "after": hex(new)}
                    for name, old, new in zip(self.names, before, after) if old != new}
+        memory = {}
+        if self.memory:
+            memory["memory"] = self.memory
+            if self.memory_omitted:
+                memory["memory_omitted"] = self.memory_omitted
+            self.memory = []
+            self.memory_omitted = 0
         if self.events.maxlen:
-            self.events.append(dict(row, changes={k: v for k, v in changes.items() if k in self.inline_names}))
+            inline = dict(row, changes={k: v for k, v in changes.items() if k in self.inline_names})
+            if (self.capture_arguments or self.capture_stack) and self.sink is None:
+                inline.update(memory)
+            self.events.append(inline)
         self.pending = None
         if self.sink is not None:
+            row.update(memory)
             row["changes"] = {k: v for k, v in changes.items() if k in self.saved_names}
-            if self.memory:
-                row["memory"] = self.memory
-            if self.memory_omitted:
-                row["memory_omitted"] = self.memory_omitted
             self.sink(row)
-        if self.memory:
-            self.memory = []
-        self.memory_omitted = 0
 
 
 class Session:
@@ -233,6 +245,10 @@ class Session:
         self.writable = merge_ranges([item for item in spans if item.is_writable])
         self.user_buffers = [(item.start, item.end) for item in (*self.case.spans, *self.extra)
                              if item.kind == "buffer"]
+        # Only label unambiguous base pointers. A debugger stack is never an argument buffer.
+        self.argument_buffers = [(start, end, self.initial_args.index(start) + 1)
+                                 for start, end in self.user_buffers
+                                 if start != self.case.debugger_stack and self.initial_args.count(start) == 1]
         self._prepare_stubs()
         self.syscall_state = (None if self.syscalls is None else
                               SyscallState(seed=self.syscalls["seed"],
@@ -497,6 +513,10 @@ class Session:
             coverage.add((previous, address))
         stub = self._stub_table.get(address)
         if stub is not None:
+            # A configured stub may replace code at a replay breakpoint.
+            if address in self.breakpoints and not (self.executed == 0 and self.skip_break == address):
+                self._stop("breakpoint", address=hex(address))
+                return
             self._apply_stub(address, stub)
             return
         if previous is not None and (previous in self.watched_branches or previous in self.branch_assertions):
@@ -565,14 +585,24 @@ class Session:
         if kind == "read" and size <= 8 and address in self.imports.got:
             self._last_got_read = (address, int.from_bytes(engine.mem_read(address, size), "little"))
         trace = self._register_trace
-        if (trace is not None and trace.capture_memory and trace.pending is not None
-                and within(self.user_buffers, address, size)
-                and any(k == kind and start <= address and address + size <= end for k, start, end in self.probes)):
-            captured = None
-            if size <= 8 and len(trace.memory) < MAX_MEMORY_EVENTS_PER_INSTRUCTION:
-                captured = (value & ((1 << (8 * size)) - 1) if kind == "write"
-                            else int.from_bytes(engine.mem_read(address, size), "little"))
-            trace.access(kind, address, size, captured)
+        if trace is None or trace.pending is None or not (
+                trace.capture_memory or trace.capture_arguments or trace.capture_stack):
+            return
+        argument = stack_offset = None
+        if trace.capture_stack and self.stack.start <= address and address + size <= self.stack.end:
+            stack_offset = address - self.initial_sp
+        else:
+            argument = next(((index, address - start) for start, end, index in self.argument_buffers
+                             if start <= address and address + size <= end), None)
+            if not (trace.capture_arguments and argument is not None) and not (
+                    trace.capture_memory and within(self.user_buffers, address, size)
+                    and any(k == kind and start <= address and address + size <= end for k, start, end in self.probes)):
+                return
+        captured = None
+        if size <= 8 and len(trace.memory) < MAX_MEMORY_EVENTS_PER_INSTRUCTION:
+            captured = (value & ((1 << (8 * size)) - 1) if kind == "write"
+                        else int.from_bytes(engine.mem_read(address, size), "little"))
+        trace.access(kind, address, size, captured, argument, stack_offset)
 
     def _invalid(self, engine, access, address, size, value, _):
         kind = ACCESS[access]
@@ -668,6 +698,7 @@ class Session:
             register_trace: list[str] | None = None, *,
             register_trace_sink: Callable[[dict], None] | None = None,
             sink_registers: Sequence[str] | None = None, capture_memory: bool = False,
+            capture_arguments: bool = False, capture_stack: bool = False,
             inline_timeout: bool = False, snapshot_registers: bool = True) -> dict:
         """Run until the function returns, a configured stop is reached or a limit applies.
 
@@ -689,7 +720,9 @@ class Session:
                 saved = inline
             else:
                 saved = self._select_trace_registers(list(sink_registers)) if sink_registers else {}
-            trace = _RegisterTrace(inline, saved, trace_limit if has_inline else 0, register_trace_sink, capture_memory)
+            trace = _RegisterTrace(inline, saved, trace_limit if has_inline else 0, register_trace_sink,
+                                   capture_memory, capture_arguments and bool(self.argument_buffers),
+                                   capture_stack and self.case.debugger_stack is None)
         before = self.read_registers() if snapshot_registers else {}
         self.skip_break = self.pc if self.reason == "breakpoint" else None
         self.reason = "running"
