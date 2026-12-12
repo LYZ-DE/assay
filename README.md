@@ -1,12 +1,13 @@
 # Assay
 
-Assay 是 IDA Pro 9.5（Windows x64）的插件。在 IDA 里选定函数或指令范围，用 Unicorn 复跑，用 angr 求解能到达指定地址的输入。模型可以通过 Hex-Rays 官方 IDA MCP 的 `assay_*` 调用。
+Assay 是 IDA Pro 9.5（Windows x64）的插件。在 IDA 里选定函数或指令范围，用 Unicorn 复跑，用 angr 求解能到达指定地址的输入，用内置模糊器找出让函数异常终止的输入。模型可以通过 Hex-Rays 官方 IDA MCP 的 `assay_*` 调用。
 
 ## 功能
 
 - **函数仿真**：运行函数或选区，按调用约定布置整数和指针参数，单步执行，读取寄存器和内存。
 - **固定输入验证**：标记成功或失败指令、预期返回值、输出字节，从保存的配置独立复跑并给出差异。
 - **输入求解**：显式计算模型、按分支求解、路径求解，以及不声明输入位置的字段发现；候选都会用固定输入复跑核对。
+- **模糊测试**：对保存的配置做覆盖率引导的仿真模糊测试，报告崩溃、挂起和失败分支的输入；每条发现都从全新会话复跑确认，并保存成可交接的运行配置，可与 AFL++ 的队列和崩溃目录互导。
 - **外部调用桩**：按名称或地址为导入函数配置行为（`fopen`、`fgets`、`memcmp`、`ptrace` 等），让执行跨过外部调用。
 - **调试停点快照**：从暂停的 x86-64 线程捕获寄存器与栈，生成可复跑的配置。
 - **轨迹**：保存、查询和比较执行轨迹，归并同一函数的多份轨迹。
@@ -56,6 +57,8 @@ uv pip install --python (Join-Path $runtime 'Scripts\python.exe') angr==10.0.7
 | `assay_verify` / `assay_verify_batch` | 用固定输入复跑，核对分支、返回值和输出字节 |
 | `assay_solve_model` / `assay_solve_path` / `assay_solve_branch` | 按模型、地址目标或分支求解并复跑候选 |
 | `assay_discover_fields` | 不声明输入位置，找出决定目标地址的输入字节 |
+| `assay_fuzz` / `assay_fuzz_replay` | 模糊测试保存的配置；回放 AFL++ 输出目录里的输入 |
+| `assay_fuzzer_stats` | 读取 AFL++ 的 `fuzzer_stats` |
 | `assay_trace_query` / `assay_trace_compare` | 查询已保存的轨迹，比较两次执行 |
 
 ## 通过 IDA MCP 调用
@@ -70,7 +73,7 @@ uv run --no-project --with ida-mcp==20261028.0.3 --with unicorn==2.1.2 python ru
 
 从源码目录运行桥接时，angr 运行时默认在仓库下的 `.angr-runtime`；也可以用 `ASSAY_ANGR_PYTHON` 指向别处。
 
-发行包里的 `run_mcp.py` 是独立的 MCP 服务（`open_case`、`run` 等 10 个工具），不连接 IDA，只对导出的 case 运行；新接入不需要它。
+发行包里的 `run_mcp.py` 是独立的 MCP 服务（`open_case`、`run`、`fuzz_config` 等 12 个工具），不连接 IDA，只对导出的 case 和保存的配置运行；新接入不需要它。
 
 ## 从源码构建
 

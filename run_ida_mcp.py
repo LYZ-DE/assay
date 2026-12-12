@@ -585,6 +585,69 @@ async def assay_solve_path(config_id: str, spec: dict[str, Any],
     return await asyncio.to_thread(solve_path_config, config_id, spec, stubs)
 
 
+@tool(title="Fuzz a saved run configuration with the Unicorn emulator")
+async def assay_fuzz(config_id: str, regions: list[dict[str, Any]] | None = None,
+                     max_runs: int = 5_000, timeout_ms: int = 30_000, instructions: int = 2_000,
+                     run_timeout_ms: int = 50, seed: int = 0, seed_dir: str | None = None,
+                     seeds: list[str] | None = None, save: bool = True,
+                     stubs: list[StubRequest] | None = None,
+                     syscalls: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Search a saved configuration for inputs that end a run abnormally. Needs no open IDB.
+
+    Each run starts from a fresh guest with mutated inputs. An input that reaches an instruction
+    edge no earlier run reached is kept and mutated again; the first half of max_runs first tries
+    one interesting value or bit flip per input position, which finds magic bytes and boundary
+    lengths. Without regions the fuzzer mutates the buffer bytes the baseline run touched, the
+    bytes the stubs hand over (stdin and files) and every argument that is not a pointer.
+    regions selects them explicitly: {"kind": "buffer", "address": "0x3000", "size": 64},
+    {"kind": "stdin", "size": 32}, {"kind": "file", "path": "license.txt", "size": 32} or
+    {"kind": "arg", "index": 1, "size": 8, "mutate": true}. A pointer argument stays fixed
+    unless mutate is true.
+    findings lists the crashes, hangs (over the per-run budget) and failure-checkpoint hits, each
+    with its stop, the input preview and, when save is true, a config_id to replay with
+    assay_open or assay_inspect. unmodeled lists transfers to code or imports no stub models.
+    return_values counts the values the function returned. seed_dir receives the corpus and the
+    crashing inputs as AFL++-style queue/ and crashes/ files, and seeds names input files or an
+    AFL++ output directory to start from. Runs in the server process, so IDA stays responsive.
+    """
+    from assay.model_solver import fuzz_config
+
+    return await asyncio.to_thread(fuzz_config, config_id, regions=regions, max_runs=max_runs,
+                                   timeout_ms=timeout_ms, instructions=instructions,
+                                   run_timeout_ms=run_timeout_ms, seed=seed, seed_dir=seed_dir,
+                                   seeds=seeds, save=save, stubs=stubs, syscalls=syscalls)
+
+
+@tool(title="Replay AFL++ input files through the Unicorn emulator")
+async def assay_fuzz_replay(config_id: str, paths: list[str], regions: list[dict[str, Any]] | None = None,
+                            instructions: int = 2_000, run_timeout_ms: int = 50, save: bool = True,
+                            stubs: list[StubRequest] | None = None,
+                            syscalls: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Run each input file through a saved configuration and classify what it does. Needs no open IDB.
+
+    paths lists files or directories; a directory with queue, crashes or hangs folders is read as
+    an AFL++ output directory. Each input is padded or cut to the input size and mapped onto the
+    regions, exactly as assay_fuzz maps its own inputs. results gives each file's outcome and
+    stop, and a config_id for every crash, hang or failure-checkpoint hit when save is true.
+    """
+    from assay.model_solver import replay_config
+
+    return await asyncio.to_thread(replay_config, config_id, paths, regions=regions,
+                                   instructions=instructions, run_timeout_ms=run_timeout_ms, save=save,
+                                   stubs=stubs, syscalls=syscalls)
+
+
+@tool(title="Read an AFL++ fuzzer_stats file")
+async def assay_fuzzer_stats(path: str) -> dict[str, Any]:
+    """Read the counters, rates and coverage of an AFL or AFL++ fuzzer_stats file.
+
+    Values keep AFL++'s own formatting, so percentages stay strings. Needs no open IDB.
+    """
+    from assay.afl_stats import read_fuzzer_stats
+
+    return await asyncio.to_thread(read_fuzzer_stats, path)
+
+
 @tool(title="Write evidence into the IDB as comments")
 async def assay_annotate(items: list[dict[str, Any]], overwrite: bool = False,
                          instance_id: str | None = None) -> dict[str, Any]:

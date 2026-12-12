@@ -68,6 +68,28 @@ def run_regression_case(document: dict, suite: dict, **limits) -> dict:
     return invoke_regression(Case.from_json(document), suite, **limits)
 
 
+def fuzz_config(config_id: str, *, stubs=None, syscalls=None, seeds=None, **options) -> dict:
+    """Fuzz a saved configuration with the Unicorn engine; needs no open database.
+
+    seeds lists input files or directories (an AFL++ output directory, for example) to start
+    from; the rest of the options are the fuzzer's own.
+    """
+    from .fuzzer import fuzz, read_seed_files
+
+    config = with_syscalls(with_stubs(load_config(config_id), stubs), syscalls)
+    files = read_seed_files(seeds or ())
+    return {**fuzz(config, seeds=[data for _, data in files], **options), "config_id": config_id,
+            "seed_files": [name for name, _ in files]}
+
+
+def replay_config(config_id: str, paths, *, stubs=None, syscalls=None, **options) -> dict:
+    """Replay input files, such as an AFL++ output directory, against a saved configuration."""
+    from .fuzzer import read_seed_files, replay_inputs
+
+    config = with_syscalls(with_stubs(load_config(config_id), stubs), syscalls)
+    return {**replay_inputs(config, read_seed_files(paths), **options), "config_id": config_id}
+
+
 def _apply_inputs(config: RunConfig, inputs: list[dict]) -> RunConfig:
     """Write the candidate bytes into the captured data and the configured buffers."""
     writes = {int(item["address"], 16): bytes.fromhex(item["hex"]) for item in inputs}

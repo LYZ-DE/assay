@@ -93,6 +93,35 @@ async def verify(session_id: str, expect: Literal["success", "failure", "returne
 
 
 @server.tool()
+async def fuzz_config(config_id: str, regions: list[dict[str, Any]] | None = None,
+                     max_runs: int = 5_000, timeout_ms: int = 30_000, instructions: int = 2_000,
+                     run_timeout_ms: int = 50, seed: int = 0, seed_dir: str | None = None,
+                     seeds: list[str] | None = None, save: bool = True) -> dict[str, Any]:
+    """Fuzz a saved run configuration with the Unicorn emulator and report abnormal inputs.
+
+    findings lists crashes, hangs and failure-checkpoint hits with a config_id to replay when save
+    is true. seed_dir receives AFL++-style queue/ and crashes/ files; seeds names input files or
+    an AFL++ output directory to start from.
+    """
+    from .model_solver import fuzz_config as run
+
+    return await asyncio.to_thread(run, config_id, regions=regions, max_runs=max_runs, timeout_ms=timeout_ms,
+                                   instructions=instructions, run_timeout_ms=run_timeout_ms, seed=seed,
+                                   seed_dir=seed_dir, seeds=seeds, save=save)
+
+
+@server.tool()
+async def replay_config(config_id: str, paths: list[str], regions: list[dict[str, Any]] | None = None,
+                       instructions: int = 2_000, run_timeout_ms: int = 50,
+                       save: bool = True) -> dict[str, Any]:
+    """Replay input files, such as an AFL++ output directory, against a saved run configuration."""
+    from .model_solver import replay_config as run
+
+    return await asyncio.to_thread(run, config_id, paths, regions=regions, instructions=instructions,
+                                   run_timeout_ms=run_timeout_ms, save=save)
+
+
+@server.tool()
 async def registers(session_id: str, values: dict[str, str] | None = None) -> dict[str, str]:
     """Inspect guest registers or set the supplied registers before resuming. Pass values as hex strings."""
     return sessions.registers(session_id, values)

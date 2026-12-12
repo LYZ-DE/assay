@@ -174,6 +174,10 @@ class Session:
                 raise ValueError(f"Initial register overrides conflict with the call frame: {', '.join(conflicts)}")
         self.breakpoints: set[int] = set()
         self._checkpoint_labels: dict[int, str] = {}
+        self.coverage: set[tuple[int | None, int]] | None = None
+        self.touched: set[tuple[int, int]] | None = None
+        self._deadline: float | None = None
+        self._memory_events = 0
         self.probes: list[tuple[str, int, int]] = []
         self.watched_branches: set[int] = set()
         self.branch_assertions: dict[int, int] = {}
@@ -440,6 +444,17 @@ class Session:
     def set_checkpoints(self, checkpoints: dict) -> None:
         self._checkpoint_labels = {address: name for name, address in normalize_checkpoints(self.case, checkpoints).items()}
 
+    def set_coverage(self, enabled: bool = True) -> None:
+        """Collect the edge between each pair of dispatched instructions, for coverage-guided fuzzing.
+
+        The set is not cleared by run(); a caller that wants one run's edges clears it first.
+        """
+        self.coverage = set() if enabled else None
+
+    def set_touched(self, enabled: bool = True) -> None:
+        """Record the exact address and size of every read and write, for input discovery."""
+        self.touched = set() if enabled else None
+
     def _stop(self, reason: str, **detail):
         self.reason = reason
         self.detail = detail
@@ -476,11 +491,14 @@ class Session:
             # At the next code hook the previous dispatch has finished, even when
             # this address is a breakpoint or the end of the loaded range.
             trace.finish(address, values, "completed")
+        previous = self._last_dispatched_pc
+        coverage = self.coverage
+        if coverage is not None:
+            coverage.add((previous, address))
         stub = self._stub_table.get(address)
         if stub is not None:
             self._apply_stub(address, stub)
             return
-        previous = self._last_dispatched_pc
         if previous is not None and (previous in self.watched_branches or previous in self.branch_assertions):
             expected = self.branch_assertions.get(previous)
             matched = expected is None or expected == address
@@ -512,6 +530,9 @@ class Session:
         if self.executed >= self.budget:
             self._stop("instruction_limit")
             return
+        if self._deadline is not None and not self.executed & 0xFF and monotonic() >= self._deadline:
+            self._stop("timeout")
+            return
         self.executed += 1
         self._last_dispatched_pc = address
         if trace is not None:
@@ -521,6 +542,16 @@ class Session:
     def _memory(self, engine, access, address, size, value, _):
         if self.reason != "running":
             return
+        if self._deadline is not None:
+            # A string instruction repeats inside one dispatched instruction, so the deadline
+            # has to be watched here as well as in the code hook.
+            self._memory_events += 1
+            if not self._memory_events & 0x3FF and monotonic() >= self._deadline:
+                self._stop("timeout")
+                return
+        touched = self.touched
+        if touched is not None:
+            touched.add((address, size))
         kind = ACCESS[access]
         if len(self.accessed) < MAX_ACCESSED_CHUNKS:
             self.accessed.add(address // ACCESS_CHUNK * ACCESS_CHUNK)
@@ -636,7 +667,15 @@ class Session:
     def run(self, steps: int = 10_000, timeout_ms: int = 250, trace_limit: int = 64,
             register_trace: list[str] | None = None, *,
             register_trace_sink: Callable[[dict], None] | None = None,
-            sink_registers: Sequence[str] | None = None, capture_memory: bool = False) -> dict:
+            sink_registers: Sequence[str] | None = None, capture_memory: bool = False,
+            inline_timeout: bool = False, snapshot_registers: bool = True) -> dict:
+        """Run until the function returns, a configured stop is reached or a limit applies.
+
+        Pass inline_timeout to enforce the time limit from the hooks instead of Unicorn's own
+        timer, which costs a thread round trip per run on Windows; a caller that runs many short
+        fresh sessions wants that. Pass snapshot_registers=False to skip the full register
+        snapshots a caller that only reads the stop reason does not use.
+        """
         if not 1 <= steps <= MAX_STEPS or not 1 <= timeout_ms <= MAX_TIMEOUT_MS or not 0 <= trace_limit <= MAX_TRACE:
             raise ValueError("Limits: 1–100000 instructions, 1–1000 ms, 0–1024 trace events")
         if self.reason != "ready" and self.reason not in RESUMABLE_STOPS:
@@ -651,12 +690,13 @@ class Session:
             else:
                 saved = self._select_trace_registers(list(sink_registers)) if sink_registers else {}
             trace = _RegisterTrace(inline, saved, trace_limit if has_inline else 0, register_trace_sink, capture_memory)
-        before = self.read_registers()
+        before = self.read_registers() if snapshot_registers else {}
         self.skip_break = self.pc if self.reason == "breakpoint" else None
         self.reason = "running"
         self.detail = {}
         self.budget = steps
         self.executed = 0
+        self._memory_events = 0
         self._last_dispatched_pc = None
         self.events = deque(maxlen=trace_limit)
         self.seen_events = 0
@@ -669,11 +709,12 @@ class Session:
         self.accessed = set()
         end = self.case.end if self.return_pc is None else self.return_pc + PAGE - 1
         deadline = monotonic() + timeout_ms / 1000
+        self._deadline = deadline if inline_timeout else None
         try:
             while True:
                 remaining = max(1, int((deadline - monotonic()) * 1000))
                 try:
-                    self.uc.emu_start(self.pc, end, timeout=remaining * 1000)
+                    self.uc.emu_start(self.pc, end, timeout=0 if inline_timeout else remaining * 1000)
                 except uc.UcError as error:
                     if self._stub_redirect is None:
                         if self.reason == "running":
@@ -683,21 +724,27 @@ class Session:
                     # The stub stopped an invalid fetch; the redirect below resumes the run.
                 if self._stub_redirect is None or self.reason != "running":
                     break
+                if self._deadline is not None and monotonic() >= self._deadline:
+                    self._stop("timeout")
+                    break
                 self.uc.reg_write(self.arch.registers[self.arch.pc], self._stub_redirect)
                 self._stub_redirect = None
         finally:
             self._register_trace = None
+            self._deadline = None
         if self.reason == "running":
             if self.uc.query(uc.UC_QUERY_TIMEOUT):
                 self.reason = "timeout"
             elif not self._boundary(self.pc, 1):
                 self.reason = "engine_stop"
-        after = self.read_registers()
+        after = self.read_registers() if snapshot_registers else {
+            self.arch.return_register: hex(self.uc.reg_read(self.arch.registers[self.arch.return_register]))}
         result = {
             "reason": self.reason, "pc": hex(self.pc), "instructions_dispatched": self.executed,
             "detail": self.detail, "return_register": self.arch.return_register,
             "return_value": after[self.arch.return_register],
-            "changed_registers": {name: val for name, val in after.items() if val != before[name]},
+            "changed_registers": ({name: val for name, val in after.items() if val != before[name]}
+                                  if snapshot_registers else {}),
             "trace": list(self.events), "trace_events_omitted": self.seen_events - len(self.events),
             "stubs": list(self._stub_calls), "stub_output": list(self.stub_state.output),
             "stub_warnings": list(self._stub_warnings),
