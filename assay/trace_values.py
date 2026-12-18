@@ -51,6 +51,24 @@ def has_output(row):
     return bool(_operation(row)[1])
 
 
+def last_exact_writer(rows, arch, reg):
+    """Return a 1-based write offset. A delta alone cannot establish the writer."""
+    aliases = _aliases(arch)
+    base = aliases[reg][0]
+    for offset in range(len(rows), 0, -1):
+        row = rows[offset - 1]
+        _, args = _operation(row)
+        if not args and row.get("operation") != "pass":
+            return None, "unsupported"
+        if args and args[0] in aliases and aliases[args[0]][0] == base:
+            if args[0] != reg:
+                return None, "alias_write"
+            return offset, None
+        if base in row["changes"]:
+            return None, "unsupported"
+    return None, "no_register_write"
+
+
 class _History:
     def __init__(self, rows, initial, arch, first):
         self.rows, self.initial, self.first = rows, initial, first
@@ -216,7 +234,7 @@ class _History:
             self.partial = True
 
 
-def explain_values(rows, initial, arch, sequence, *, target="output", read_index=1):
+def explain_values(rows, initial, arch, sequence, *, target="output", read_index=1, include_term=False):
     if arch not in ("x86", "x86_64"):
         raise ValueError("Calculation history requires x86 or x86-64")
     if not rows or rows[-1]["sequence"] != sequence or rows[-1]["status"] != "completed":
@@ -231,7 +249,7 @@ def explain_values(rows, initial, arch, sequence, *, target="output", read_index
         raise ValueError("Choose read or output")
     return {"status": "partial" if history.partial else "observed", "first_sequence": first,
             "sequence": sequence, "nodes": history.nodes, "node_limit": MAX_NODES,
-            "expression": expression_report(history.nodes, history.aliases, history.partial)}
+            "expression": expression_report(history.nodes, history.aliases, history.partial, include_term=include_term)}
 
 
 def trace_values(trace_id, sequence, *, target="output", read_index=1):

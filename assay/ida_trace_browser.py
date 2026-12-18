@@ -26,9 +26,10 @@ def memory_lines(row):
 
 
 class TraceBrowser(QtCore.QObject):
-    def __init__(self, page, table, mono, jump, compare_actions):
+    def __init__(self, page, table, mono, jump, compare_actions, jump_assembly):
         super().__init__(page)
         self.table, self.mono, self.jump = table, mono, jump
+        self.jump_assembly = jump_assembly
         table.verticalHeader().show()
         table.verticalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Fixed)
         self.recorder = self.scan = None
@@ -231,6 +232,11 @@ class TraceBrowser(QtCore.QObject):
                 self._display(self.round_rows)
                 if self.round_column < len(self.round_rows):
                     self.table.setCurrentCell(self.round_column, 0)
+                    event = self.round_rows[self.round_column]
+                    if self.round_navigation == "pseudo":
+                        self.jump(event)
+                    elif self.round_navigation == "assembly":
+                        self.jump_assembly(int(event["address"], 16))
             else:
                 self.round_rows.extend(row for _, row in batch)
                 self.timer.start(0)
@@ -262,7 +268,7 @@ class TraceBrowser(QtCore.QObject):
         self.previous.setEnabled(len(self.offsets) > 1)
         self.following.setEnabled(self.next_offset is not None)
 
-    def expand(self, row, iteration=1, offset=1):
+    def expand(self, row, iteration=1, offset=1, navigation=None):
         if not 0 <= row < len(self.visible) or self.visible[row]["status"] != "repeated":
             return False
         self.group_row = row
@@ -278,12 +284,13 @@ class TraceBrowser(QtCore.QObject):
             self.round_number.setSuffix(f" / {count} 轮")
             self.round_number.setValue(iteration)
         self.round_number.show()
-        self._show_round()
+        self._show_round(navigation=navigation)
         return True
 
-    def _show_round(self):
+    def _show_round(self, *, navigation=None):
         if self.group_row is None:
             return
+        self.round_navigation = navigation
         group = self.matches[self.group_row]
         start = group["sequence"] + (self.round_number.value() - 1) * group["period"]
         end = start + group["period"] - 1

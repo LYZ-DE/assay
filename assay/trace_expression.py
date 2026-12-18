@@ -96,7 +96,7 @@ class _Builder:
         return term
 
 
-def expression_report(nodes, aliases, partial):
+def expression_report(nodes, aliases, partial, *, include_term=False):
     """Only publish a complete formula when every dependency is accounted for."""
     if partial:
         for i, node in enumerate(nodes):
@@ -128,4 +128,6 @@ def expression_report(nodes, aliases, partial):
         if compact["text"] != report.get("text"):
             report["simplified"] = compact
             report.setdefault("text", compact["text"])
+    if include_term:
+        report["_term"] = result
     return report

@@ -30,6 +30,8 @@ class LoopDialog(QtWidgets.QDialog):
         bar.addWidget(self.target, 1)
         self.previous = QtWidgets.QPushButton("上一页")
         self.following = QtWidgets.QPushButton("下一页")
+        self.last = QtWidgets.QPushButton("选中末轮")
+        self.last.clicked.connect(self._last_round)
         self.first = QtWidgets.QSpinBox()
         self.first.setRange(1, group["iterations"])
         self.first.setPrefix("从第 ")
@@ -38,7 +40,7 @@ class LoopDialog(QtWidgets.QDialog):
         self.first.valueChanged.connect(self._load)
         self.previous.clicked.connect(lambda: self.first.setValue(max(1, self.first.value() - PAGE_ROUNDS)))
         self.following.clicked.connect(lambda: self.first.setValue(self.report["next_round"]))
-        for control in (self.previous, self.first, self.following):
+        for control in (self.previous, self.first, self.following, self.last):
             bar.addWidget(control)
         root.addLayout(bar)
         self.formula = QtWidgets.QPlainTextEdit()
@@ -74,6 +76,12 @@ class LoopDialog(QtWidgets.QDialog):
         footer.addWidget(QtWidgets.QLabel("对照寄存器"))
         footer.addWidget(self.register)
         footer.addStretch()
+        self.chain_button = QtWidgets.QPushButton("跨轮追踪")
+        self.chain_button.clicked.connect(self._chain)
+        footer.addWidget(self.chain_button)
+        self.graph_button = QtWidgets.QPushButton("数据流图")
+        self.graph_button.clicked.connect(self._graph)
+        footer.addWidget(self.graph_button)
         self.locate = QtWidgets.QPushButton("查看本轮指令")
         self.locate.clicked.connect(self._jump)
         close = QtWidgets.QPushButton("关闭")
@@ -86,13 +94,25 @@ class LoopDialog(QtWidgets.QDialog):
         self.timer.timeout.connect(self._advance)
         self._load()
 
+    def _last_round(self):
+        last = self.group["iterations"]
+        if self.report and self.page.last == last:
+            self.table.setCurrentCell(last - self.page.first, 0)
+            self.table.scrollToBottom()
+        else:
+            self.first.setValue(max(1, last - PAGE_ROUNDS + 1))
+            self.select_last = True
+
     def _load(self):
         self.timer.stop()
+        self.select_last = False
         self.report = None
         self.target.setEnabled(False)
         self.previous.setEnabled(self.first.value() > 1)
         self.following.setEnabled(False)
         self.locate.setEnabled(False)
+        self.chain_button.setEnabled(False)
+        self.graph_button.setEnabled(False)
         self.table.setRowCount(0)
         self.formula.clear()
         self.summary.setText("正在核对各轮轨迹…")
@@ -122,6 +142,9 @@ class LoopDialog(QtWidgets.QDialog):
             self.summary.setText(str(error))
             return
         report = self.report
+        if self.select_last:
+            selected = len(report["rounds"]) - 1
+            self.select_last = False
         with QtCore.QSignalBlocker(self.target):
             self.target.clear()
             for t in report["targets"]:
@@ -173,6 +196,10 @@ class LoopDialog(QtWidgets.QDialog):
         self.table.setCurrentCell(selected, 0)
         if not selected:
             self.table.scrollToTop()
+        elif selected == len(report["rounds"]) - 1:
+            self.table.scrollToBottom()
+        else:
+            self.table.scrollToItem(self.table.item(selected, 0))
 
     def _register_column(self):
         name = self.register.currentData()
@@ -185,10 +212,18 @@ class LoopDialog(QtWidgets.QDialog):
     def _detail(self):
         i = self.table.currentRow()
         self.locate.setEnabled(self.report is not None and i >= 0)
+        self.chain_button.setEnabled(False)
+        self.graph_button.setEnabled(False)
         if not self.locate.isEnabled():
             return
         row = self.report["rounds"][i]
         out = row["output"]
+        self.chain_button.setEnabled(bool(out.get("bindings")))
+        self.chain_button.setToolTip("查找上一轮对寄存器或内存的写入" if self.chain_button.isEnabled()
+                                     else "需要能核对寄存器或内存输入的结果")
+        available = self.page.can_graph()
+        self.graph_button.setEnabled(available)
+        self.graph_button.setToolTip("查看本轮结果的输入和中间值" if available else "需要可追溯的 x86 或 x64 整数指令")
         if "formula" in out:
             formula = self.report["formulas"][out["formula"]]
             self.formula.setPlainText(f"第 {row['round']} 轮  ·  {formula['bits']} 位  ·  {formula['text']}")
@@ -204,6 +239,29 @@ class LoopDialog(QtWidgets.QDialog):
         if row["memory_omitted"]:
             labels.append(f"省略 {row['memory_omitted']} 次访存")
         self.details.setText("    ".join(labels) or "双击一行查看该轮的原始指令。")
+
+    def _chain(self):
+        from .ida_trace_chain import ChainDialog
+
+        number = self.report["rounds"][self.table.currentRow()]["round"]
+        dialog = ChainDialog(self, self.recorder, self.page, self.report, number)
+        dialog.exec()
+        if dialog.destination:
+            self.destination = dialog.destination
+            self.accept()
+        dialog.deleteLater()
+
+    def _graph(self):
+        from .ida_loop_graph import LoopGraphDialog
+
+        number = self.report["rounds"][self.table.currentRow()]["round"]
+        dialog = LoopGraphDialog(self, self.recorder, self.page, self.report, number)
+        dialog.exec()
+        self.table.setCurrentCell(dialog.number.value() - self.page.first, 0)
+        if dialog.destination:
+            self.destination = dialog.destination
+            self.accept()
+        dialog.deleteLater()
 
     def _jump(self):
         if self.locate.isEnabled():

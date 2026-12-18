@@ -20,6 +20,7 @@ from assay.trace_query import list_comparisons, query_trace
 from assay.trace_source import trace_source
 from assay.trace_values import trace_values
 from assay.trace_loops import trace_loop
+from assay.trace_chain import trace_chain
 from assay.verification import DEFAULT_BATCH_INSTRUCTIONS
 from assay.wasm import DEFAULT_FUEL
 
@@ -534,11 +535,19 @@ async def assay_trace_query(trace_id: str, cursor: int | None = None, limit: int
 @tool(title="Inspect loop formulas, register steps and memory accesses by iteration")
 async def assay_trace_loop(trace_id: str, sequence: int, period: int, iterations: int,
                            first_round: int = 1, limit: int = 16, target_offset: int | None = None,
-                           instance_id: str | None = None) -> dict[str, Any]:
+                           instance_id: str | None = None, graph_round: int | None = None,
+                           graph_depth: int = 1) -> dict[str, Any]:
     """Pass sequence, period and iterations from a repeated row in assay_trace_query(fold_loops=true).
 
     Use target_offset (1-based instruction within the round) to select another output from targets.
     For paging, pass next_round as first_round with the same target_offset and group. Limit 1 to 32.
+    Set graph_round to a result on this page. graph_depth includes 1 to 32 rounds ending there,
+    even across page boundaries. Inspect graph.status, first_round and reason before drawing conclusions.
+    Node round and offset are 1-based. Edge cross_round marks register or memory transfers.
+    graph.pseudocode describes only the matched integer slice. Check status, form and text.
+    lines maps one-based source lines to zero-based node indices. Do not extrapolate loop counts.
+    Graph edges point from input to consumer by zero-based node index. Sequence numbers are original.
+    Entry registers have no writer here. A read without an observed write has unknown earlier origin.
     Only the displayed rounds are summarized. Register operands are round-entry values. Each output
     indexes formulas from zero when matched, otherwise check reason. Registers are [before, after].
     Memory is limited to eight observations per round. Check memory_omitted. Steps are observed
@@ -546,9 +555,35 @@ async def assay_trace_loop(trace_id: str, sequence: int, period: int, iterations
     """
     options = dict(trace_id=trace_id, sequence=sequence, period=period, iterations=iterations,
                    first_round=first_round, limit=limit, target_offset=target_offset)
+    if graph_round is not None:
+        options["graph_round"] = graph_round
+    if graph_depth != 1:
+        options["graph_depth"] = graph_depth
     if instance_id is None:
         return await asyncio.to_thread(trace_loop, **options)
     return await _invoke("trace_loop", instance_id, **options)
+
+
+@tool(title="Trace a loop result backwards through a register or memory read")
+async def assay_trace_chain(trace_id: str, sequence: int, period: int, iterations: int,
+                            end_round: int | None = None, target_offset: int | None = None,
+                            register: str | None = None, limit: int = 16,
+                            instance_id: str | None = None, memory_offset: int | None = None) -> dict[str, Any]:
+    """Pass a repeated group's sequence, period and iterations. Defaults to the last round.
+
+    Use target_offset from assay_trace_loop to choose a result. For choose_input or choose_register,
+    select register from candidates OR memory_offset from memory_candidates[].offset (1-based
+    instruction position, not byte offset). Rows run backwards. writer is the preceding round's
+    verified definition of entry. For more, keep the group and use all continuation fields.
+    Stop at partial and explain reason and read.fragments if available. Limit 1 to 32 rows.
+    """
+    options = dict(trace_id=trace_id, sequence=sequence, period=period, iterations=iterations,
+                   end_round=end_round, target_offset=target_offset, register=register, limit=limit)
+    if memory_offset is not None:
+        options["memory_offset"] = memory_offset
+    if instance_id is None:
+        return await asyncio.to_thread(trace_chain, **options)
+    return await _invoke("trace_chain", instance_id, **options)
 
 
 @tool(title="Locate recorded writes preceding a buffer or stack read")

@@ -328,7 +328,7 @@ class AssayPanel(ida_kernwin.PluginForm):
         root.addWidget(self.footer)
         self.panel_layout = PanelLayout(self.widget, self.scope_table, self.trace_table, self.mono, self._layout_header)
         self.trace_browser = TraceBrowser(self.panel_layout.page, self.trace_table, self.mono, self._jump_event,
-                                          (self.keep_run, self.compare_current, self.compare_saved))
+                                          (self.keep_run, self.compare_current, self.compare_saved), self._jump_assembly)
         self.tabs.addTab(self.panel_layout.page, "执行轨迹")
         self.register_table = _table(["寄存器", "当前值"])
         self.register_table.setObjectName("assayRegisters")

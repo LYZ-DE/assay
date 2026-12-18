@@ -206,6 +206,10 @@ class Emulator(Sessions):
         from .trace_loops import trace_loop
         return trace_loop(trace_id, sequence, period, iterations, **options)
 
+    def trace_chain(self, trace_id: str, sequence: int, period: int, iterations: int, **options) -> dict:
+        from .trace_chain import trace_chain
+        return trace_chain(trace_id, sequence, period, iterations, **options)
+
     def trace_values(self, trace_id: str, sequence: int, **options) -> dict:
         from .trace_values import trace_values
         return trace_values(trace_id, sequence, **options)

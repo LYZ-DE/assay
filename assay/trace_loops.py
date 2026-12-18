@@ -1,9 +1,12 @@
 """Describe one page of repeated instructions using each iteration's own entry state."""
 
+from dataclasses import dataclass
+
 from .trace_folding import MAX_PERIOD
 from .trace_query import MAX_LIMIT, query_trace
 from .trace_source import parent_register
 from .trace_values import explain_values, has_output, location
+from .trace_program import pseudocode
 
 PAGE_ROUNDS = 32
 _FLAGS = {"eflags", "rflags", "nzcv"}
@@ -66,6 +69,58 @@ def _feedback(rounds, formulas, arch):
     return sorted(candidates)
 
 
+def _history(body, entry, arch, offset, *, include_term=False):
+    # Only this private view is rebased. The first included entry bounds the dependency search.
+    local = [dict(row, sequence=i) for i, row in enumerate(body[:offset], 1)]
+    return explain_values(local, entry, arch, offset, include_term=include_term)
+
+
+def _round_graph(body, entry, arch, offset, number, period):
+    # Reconstruct the entire selected prefix once. Shared instruction results
+    # then have one identity even when used by several rounds or byte fragments.
+    first = number - len(body) // period + 1
+    history = _history(body, entry, arch, len(body) - period + offset, include_term=True)
+    nodes, edges, indices = [], [], {}
+    for i, raw in enumerate(history["nodes"]):
+        parent = raw["parent"]
+        fragment = {k: raw[k] for k in ("read_offset", "read_size", "writer_offset") if k in raw}
+        if raw["status"] == "no_write_seen":
+            nodes[indices[parent]].setdefault("no_write_seen", []).append(fragment)
+            continue
+        if raw["status"] == "reference":
+            source = indices[raw["reference"]]
+        else:
+            source = len(nodes)
+            node = {k: v for k, v in raw.items() if k not in fragment and k not in ("parent", "region")}
+            if "sequence" in raw:
+                index = raw["sequence"] - 1
+                row = body[index]
+                node.update(round=first + index // period, offset=index % period + 1, sequence=row["sequence"],
+                            instruction=row.get("disassembly") or raw["operation"])
+                if raw["status"] == "read":
+                    node["address"] = next(a["address"] for a in row["memory"] if a["kind"] == "read")
+            elif raw["status"] == "initial_register":
+                node["round"] = first
+            nodes.append(node)
+        indices[i] = source
+        if parent is not None:
+            target = indices[parent]
+            edge = {"from": source, "to": target, **fragment}
+            producer, consumer = nodes[source], nodes[target]
+            if ("sequence" in producer and "sequence" in consumer and producer["round"] < consumer["round"]
+                    and producer["status"] in ("computed", "zero")):
+                edge["cross_round"] = "memory" if consumer["status"] == "read" else "register"
+            edges.append(edge)
+    graph = {"round": number, "first_round": first, "target_offset": offset, "root": 0,
+             "status": history["status"], "node_limit": history["node_limit"], "nodes": nodes, "edges": edges}
+    if history["expression"]["status"] != "matched":
+        graph.update(status="partial", reason=history["expression"]["reason"])
+        graph["pseudocode"] = {"status": "unavailable", "reason": graph["reason"]}
+    else:
+        graph["pseudocode"] = pseudocode(graph, indices, history["expression"]["_term"])
+    return graph
+
+
 def _round_value(body, entry, arch, offset):
     event = body[offset - 1]
     selected = {"sequence": event["sequence"], "value": None}
@@ -77,10 +132,7 @@ def _round_value(body, entry, arch, offset):
     if arch not in ("x86", "x86_64") or not has_output(event):
         selected["reason"] = "unsupported"
         return selected, None
-    # The first instruction of this iteration is the expression boundary. Keep
-    # original sequence numbers in the report and only rebase the private copy.
-    local = [dict(row, sequence=i) for i, row in enumerate(body[:offset], 1)]
-    report = explain_values(local, entry, arch, offset)
+    report = _history(body, entry, arch, offset)
     expr = report["expression"]
     if expr["status"] != "matched":
         selected["reason"] = expr["reason"]
@@ -127,6 +179,16 @@ def _streams(rounds):
                             "first": first["location"], "last": rounds[-1]["memory"][index]["location"],
                             "stride": _stride(addresses)})
     return streams
+
+
+@dataclass
+class RoundContext:
+    body: list
+    entry: dict
+    exit: dict
+
+    def value(self, arch, offset):
+        return _round_value(self.body, self.entry, arch, offset)
 
 
 class LoopPage:
@@ -177,27 +239,47 @@ class LoopPage:
                 raise ValueError("当前路径已经退出该循环。")
         return state, body
 
-    def describe(self, initial, arch, target_offset=None):
+    def can_graph(self):
+        body = self.rounds[self.first].body
+        return self._arch in ("x86", "x86_64") and has_output(body[self._target_offset - 1])
+
+    def graph(self, number):
+        if type(number) is not int or not self.first <= number <= self.last:
+            raise ValueError("graph_round must be a round on the requested page")
+        if not self.can_graph():
+            return {"round": number, "target_offset": self._target_offset, "status": "unavailable",
+                    "reason": "unsupported", "nodes": [], "edges": []}
+        current = self.rounds[number]
+        return _round_graph(current.body, current.entry, self._arch, self._target_offset, number, self.period)
+
+    def contexts(self, initial):
+        """Reconstruct round boundaries, including the preceding round for cross-page links."""
         state, rows = self._context(initial)
-        first = self.begin - self.check
-        choices = _targets(rows[first:first+self.period])
-        registers = sorted(set().union(*(_updates(row) for row in rows)))
-        rounds, contexts, formulas = [], [], []
+        contexts = {}
         for i in range(0, len(rows), self.period):
             body = rows[i:i+self.period]
-            entry = state.copy()
+            entry = state
+            state = entry.copy()
             for row in body:
                 for name, change in _updates(row).items():
                     if state[name] != change["before"]:
                         raise ValueError("连续两条寄存器记录不一致，无法还原轮次入口。")
                     state[name] = change["after"]
-            seq = body[0]["sequence"]
-            if seq < self.begin or seq >= self.sequence + self.last * self.period:
-                continue
-            contexts.append((body, entry))
-            memory, omitted = _memory(body)
+            number = (body[0]["sequence"] - self.sequence) // self.period + 1
+            contexts[number] = RoundContext(body, entry, state)
+        return contexts
+
+    def describe(self, initial, arch, target_offset=None):
+        window = self.contexts(initial)
+        registers = sorted({name for current in window.values() for row in current.body for name in _updates(row)})
+        contexts = [window[n] for n in range(self.first, self.last + 1)]
+        choices = _targets(contexts[0].body)
+        rounds, formulas = [], []
+        for current in contexts:
+            seq = current.body[0]["sequence"]
+            memory, omitted = _memory(current.body)
             rounds.append({"round": self.first + len(rounds), "sequence": seq,
-                           "registers": {reg: [entry[reg], state[reg]] for reg in registers},
+                           "registers": {reg: [current.entry[reg], current.exit[reg]] for reg in registers},
                            "memory": memory, "memory_omitted": omitted})
         strides = {}
         for name in registers:
@@ -205,11 +287,12 @@ class LoopPage:
             if len(rounds) > 1 and len(steps) == 1 and 0 not in steps:
                 strides[name] = steps.pop()
         if target_offset is None:
-            target_offset = _default_target(choices, contexts[0][0], strides, arch)
+            target_offset = _default_target(choices, contexts[0].body, strides, arch)
         if type(target_offset) is not int or not 1 <= target_offset <= self.period:
             raise ValueError("target_offset must identify an instruction in the loop body")
-        for item, (body, entry) in zip(rounds, contexts):
-            selected, formula = _round_value(body, entry, arch, target_offset)
+        self.rounds, self._arch, self._target_offset = window, arch, target_offset
+        for item, current in zip(rounds, contexts):
+            selected, formula = current.value(arch, target_offset)
             if formula:
                 if formula not in formulas:
                     formulas.append(formula)
@@ -225,8 +308,25 @@ class LoopPage:
                 "streams": _streams(rounds), "rounds": rounds}
 
 
-def trace_loop(trace_id, sequence, period, iterations, *, first_round=1, limit=PAGE_ROUNDS, target_offset=None):
-    window = LoopPage(sequence, period, iterations, first_round, limit)
+class GraphRequest:
+    """Reuse the loaded contexts, or request one contiguous window spanning the page boundary."""
+
+    def __init__(self, page, number, offset, depth):
+        if type(depth) is not int or not 1 <= depth <= PAGE_ROUNDS:
+            raise ValueError("graph_depth must be between 1 and 32")
+        self.page, self.number, self.offset = page, number, offset
+        self.first = max(1, number - depth + 1)
+        self.window = None
+        if self.first not in page.rounds or number not in page.rounds:
+            self.window = LoopPage(page.sequence, page.period, page.iterations, self.first, number - self.first + 1)
+
+    def build(self, initial, arch):
+        contexts = self.window.contexts(initial) if self.window else self.page.rounds
+        body = [event for n in range(self.first, self.number + 1) for event in contexts[n].body]
+        return _round_graph(body, contexts[self.first].entry, arch, self.offset, self.number, self.page.period)
+
+
+def load_window(trace_id, window):
     cursor = None
     while True:
         page = query_trace(trace_id, first_sequence=window.start, last_sequence=window.end,
@@ -234,5 +334,24 @@ def trace_loop(trace_id, sequence, period, iterations, *, first_round=1, limit=P
         window.rows.extend(page["rows"])
         cursor = page["next_cursor"]
         if cursor is None:
-            summary = page["summary"]
-            return window.describe(summary.get("initial_registers", {}), summary["case"]["arch"], target_offset)
+            return page["summary"]
+
+
+def trace_loop(trace_id, sequence, period, iterations, *, first_round=1, limit=PAGE_ROUNDS, target_offset=None,
+               graph_round=None, graph_depth=1):
+    if graph_round is None and graph_depth != 1:
+        raise ValueError("graph_depth requires graph_round")
+    window = LoopPage(sequence, period, iterations, first_round, limit)
+    summary = load_window(trace_id, window)
+    report = window.describe(summary.get("initial_registers", {}), summary["case"]["arch"], target_offset)
+    if graph_round is not None:
+        if type(graph_round) is not int or not window.first <= graph_round <= window.last:
+            raise ValueError("graph_round must be a round on the requested page")
+        request = GraphRequest(window, graph_round, report["target_offset"], graph_depth)
+        if not window.can_graph():
+            report["graph"] = window.graph(graph_round)
+        else:
+            if request.window:
+                load_window(trace_id, request.window)
+            report["graph"] = request.build(summary.get("initial_registers", {}), summary["case"]["arch"])
+    return report

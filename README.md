@@ -129,6 +129,26 @@ t1 = u32(input + 0x10)
 
 **单击折叠行**，工具栏中的 **来源** 会变为 **归纳**。点 **归纳** 打开逐轮对照表。默认优先核对写入参数缓冲区的结果。在 **轮内指令** 中可改选中间计算，底部的 **对照寄存器** 用于切换入口值和结束值。双击任一轮会直接定位到这一轮中选定的那条指令。
 
+在归纳表中点 **选中末轮 → 数据流图**。界面默认联看最后两轮，选择第一轮时仅看一轮。支持以下三种视图。
+
+- **运算图** 在多轮运算结构相同且能核对跨轮来源时可用。每轮一列，从上到下看这一轮的运算，横向对比同一变量。入口列显示所选范围开始时的值。图中合并了不改变数值的搬运。
+- **指令图** 保留逐条指令。紫色实线表示跨轮寄存器传递，橙色虚线表示跨轮内存传递。选中接收值的节点可查看来源轮次、原始序号和内存字节范围。
+- **类 C 代码** 展示所选结果的计算过程。单击赋值语句，右侧会列出各轮的轨迹序号和实测值。双击对应行定位汇编，点 **复制代码** 复制当前片段。只有确认了重复的运算和操作数来源时才合并成循环，其余已核对的运算按依赖顺序展开。
+
+图例只显示当前图用到的颜色。青色标出入口和读取，蓝色表示普通运算，紫色实线和橙色虚线分别连接跨轮寄存器和内存，绿色标出所选计算的结果。类 C 循环中的变量沿用运算图的颜色。鼠标悬停可突出节点的直接连线，粗边框保留当前选中项。
+
+单击图中节点查看实测值，双击定位汇编，也可按 **F5** 跳转至 Hex-Rays 伪代码。没有对应行时回到汇编。拖动空白处平移，按住 Ctrl 滚轮缩放。选择中间运算后点 **以此为结果** 可继续向前展开，点 **返回上层** 回到原结果。
+
+类 C 代码中的变量名由插件生成，`u32` 等表示定宽整数，`join_le` 表示按小端顺序拼接。数组按实际读值排列，索引从当前窗口的 0 开始。循环次数只覆盖图中核对过的轮次，`return` 表示所选计算结果。片段不还原完整函数、未执行分支或原始变量名。
+
+图按实测轨迹回查 x86 和 x64 整数运算，可向前联看最多 32 轮，止于当前折叠组。联看范围可以越过表格页首。一次最多核对 64 个来源节点，包含共用结果的引用和字节分段。若提示部分可核对，可减少轮数或从中间运算继续。未见先前写入的读值可能来自所示范围外，不能直接认定为初始输入。
+
+**沿一条来源回看长循环**。在归纳表中点 **选中末轮 → 跨轮追踪**，也可以从单轮数据流图打开。在 **追踪来源** 中选择入口寄存器或内存读指令。只有一个明确候选时自动开始。也可以在单轮图上先点入口寄存器或读取节点，再打开追踪。表格从所选轮次往前列出每轮入口、其他操作数、结果与原始序号。点 **最早一轮** 查看当前已核对的最早记录。
+
+双击 **入口来自** 列跳到上一轮的写入。点 **定位读取** 查看本轮读指令，双击其余列定位本行结果。按 F5 查看本行结果对应的伪代码。追踪会跨页继续，可随时暂停。
+
+一次跟踪一个同名同位宽寄存器，或一条轮内读取指令。跟踪内存时请记录参数缓冲区或仿真栈读写。每轮按实际地址查找各字节最近的已记录写入，因此可处理地址逐轮移动的缓冲区。只有相邻轮次之间存在单次完整写入、读写范围与字节相符且能核对写入运算时才继续。部分覆盖时保留分段信息，访存缺失或值不一致时停止。组首轮的来源仍可能在组外。
+
 例如，将下面的代码保存为 `rounds.c`，在 Windows x64 上用 `gcc -O1 -shared rounds.c -o rounds.dll` 编译。
 
 ```c
@@ -178,7 +198,8 @@ __declspec(dllexport) unsigned rolling_sum(const unsigned *input, unsigned *out,
 | `assay_fuzz` / `assay_fuzz_replay` | 模糊测试保存的配置；回放 AFL++ 输出目录里的输入 |
 | `assay_fuzzer_stats` | 读取 AFL++ 的 `fuzzer_stats` |
 | `assay_trace_query` / `assay_trace_compare` | 查询已保存的轨迹，比较两次执行 |
-| `assay_trace_loop` | 按轮核对公式、寄存器变化、读写步长和中间值 |
+| `assay_trace_loop` | 按轮核对公式、寄存器变化和读写步长，按需返回数据流图及类 C 代码 |
+| `assay_trace_chain` | 从末轮或指定轮次的结果沿入口寄存器或内存读取核对上一轮写入 |
 | `assay_trace_source` | 反查一次读取之前各段字节最近记录的写入 |
 | `assay_trace_values` | 从一次输出或读取追溯计算过程，返回表达式、实测值和来源节点 |
 | `assay_trace` / `assay_record` | 设置读写探针，跨单步或多次运行保存轨迹 |
@@ -213,6 +234,20 @@ uv run --no-project --with ida-mcp==20261028.0.3 --with unicorn==2.1.2 python ru
 
 `matched` 是本页公式核对成功的轮数。`rounds[].output.formula` 从 0 开始索引 `formulas`，`output.sequence` 是原始指令序号。未核对成功时查看 `output.reason`，另检查 `memory_omitted`。寄存器步长见 `register_steps`，访存位置与步长见 `streams`，本轮结果与下一轮入口值相符的寄存器见 `next_entry_matches`。
 
+在上面的末页查询中加入 `graph_round=320`，即可读到第 320 轮的 `graph`。轮次必须落在请求页内。省略该参数时不返回图。先检查 `graph.status`，若为 `partial` 或 `unavailable`，查看 `reason`。从 `nodes[root]` 反查结果，`edges` 的 `from` 指向来源，`to` 指向使用者，均从 0 开始索引节点。相同的边可以表示同一结果参与两次运算。节点的 `round` 与 `offset` 从 1 开始，`sequence` 为原始指令序号。`no_write_seen` 标出图中未见先前写入的读取区间。
+
+用 `graph_depth` 指定包含结果轮在内的回查轮数（默认 1，最多 32）。实际范围见 `graph.first_round` 与 `graph.round`。在混合状态样例中，`assay_trace_loop(trace_id=…, sequence=9, period=7, iterations=320, first_round=320, limit=1, graph_round=320, graph_depth=3)` 只返回第 320 轮的表格数据，同时给出第 318–320 轮的依赖图。`edges[].cross_round` 值为 `register` 或 `memory` 时表示跨轮传递。内存边的 `writer_offset` 和 `read_offset` 分别指写入和读取中的字节偏移，`read_size` 是本段字节数。遇到 `reason="node_limit"` 时，可取已显示运算节点的 `round` 和 `offset`，作为下一次的 `graph_round` 和 `target_offset`，并调整 `first_round` 使该轮落在查询页内。
+
+请求图后查看 `graph.pseudocode`。当 `status="matched"` 时，`text` 包含可读片段，`form` 为 `loop` 或 `straight`，`value` 为本次结果。用 `lines[].line` 从 1 开始定位语句，`lines[].nodes` 从 0 开始索引 `graph.nodes`。遇到 `unavailable` 时查看 `reason`。MCP 的 `graph_depth` 默认仍为 1，需联看时显式传入。
+
+要从样例的最终写回追到早期运算，调用 `assay_trace_chain(trace_id=…, sequence=8, period=6, iterations=320, target_offset=3, limit=32)`。省略 `end_round` 时从末轮开始。第 320 轮结果指令是 #1924，该轮 EAX 入口值来自第 319 轮的 #1917。继续追踪时，目标随实际写入位置切换到轮内第 2 条指令。
+
+若循环把中间值保存在内存，例如每轮执行 `*state = (*state ^ input[i]) + 7`，可从 `memory_candidates` 中选择读状态的指令。实测示例为 `assay_trace_chain(trace_id=…, sequence=8, period=7, iterations=320, target_offset=4, memory_offset=1)`。其中 `memory_offset` 表示轮内第几条指令，从 1 开始。第 320 轮的 #2241 读取上一轮 #2237 写入的 4 字节。第 2 条指令读入新的输入，在上一轮未见相应写入。
+
+- `choose_register` 或 `choose_input` 时从 `candidates` 选 `register`，或从 `memory_candidates[].offset` 选 `memory_offset`，两项只传一项。每行 `entry` 是观察值，`read` 记录内存读取，`writer` 指向已核对的上一轮写入。若有 `read.fragments`，按内存顺序核对各段的 `written_hex` 和 `read_hex`。
+- `more` 时保留分组参数，将 `continuation` 中的所有字段一起用于下一次请求。默认每页 16 轮，最多 32 轮。
+- `observed` 时检查 `reason`，区分抵达组首轮和写入已不再依赖所选入口。若为 `partial` 或 `unavailable`，检查 `reason` 及可用的 `blocked_round`、`blocked_sequence`，保留未核实的来源。
+
 从源码目录运行桥接时，angr 运行时默认在仓库下的 `.angr-runtime`；也可以用 `ASSAY_ANGR_PYTHON` 指向别处。
 
 发行包里的 `run_mcp.py` 是独立的 MCP 服务（`open_case`、`run`、`fuzz_config` 等 12 个工具），不连接 IDA，只对导出的 case 和保存的配置运行；新接入不需要它。
@@ -229,6 +264,14 @@ python Build-AssayPackage.py
 第一条生成 `dist\Assay-<版本>-windows-x64\assay.dll` 和 `SHA256SUMS.txt`；第二条打成 `dist\Assay-<版本>-windows-x64.zip`，其中还有 README、LICENSE 和 MCP 桥接所需的源码。正式分发时可用 `--sign-thumbprint` 与 `--timestamp-url` 做 Authenticode 签名。
 
 不需要 IDA 也能先自检：`python examples/headless_tour.py` 会用内置的最小函数演示验证、轨迹对比、导入桩和按分支求解。运行测试先装 `python -m pip install -r requirements-dev.txt`，再执行 `python -m pytest tests -q`。
+
+## 后续计划
+
+以下三项按优先级排列，尚未交付。
+
+1. **在 IDA 中重开轨迹**。通过 `.trace` 文件或轨迹 ID 恢复折叠行、逐轮表和数据流图。用例目标是重启 IDA 后直接查看上次保存的第 320 轮，无需重新运行程序。
+2. **按轮比较两次执行**。在现有指令级对比上，找出已对齐轮次中首次观察到不同值的变量，同时列出两侧的值、轨迹序号和指令地址。无法对齐时标明中断位置。界面和 MCP 共用比较结果。
+3. **在图与 IDA 之间双向定位**。允许保留图窗查看汇编和 F5。从代码行反查对应节点，一条指令执行多次时可选轮次。通过 MCP 共享轨迹 ID、轮次和序号，让模型能复查同一位置。
 
 ## 许可
 
