@@ -31,20 +31,42 @@ class AssayView:
             ida_kernwin.warning(f"{PRODUCT_NAME}: {error}")
         return True
 
-    def _show_panel(self):
+    def open_call(self, address, kind, current):
+        from .ida_call_action import prepare_call, selected_call
+
+        try:
+            if self.panel and self.panel.running:
+                raise ValueError("请先暂停当前仿真。")
+            pc = selected_call(current, address, kind)
+            if pc is None:
+                return
+            prepared = prepare_call(self.panel.widget if self.panel else None, pc)
+            if prepared is None:
+                return
+            case, signature, inputs, run = prepared
+            self._show_panel(current=current, call=(pc, signature, inputs), case=case)
+            if run:
+                self.panel._run()
+        except Exception as error:
+            ida_kernwin.warning(f"{PRODUCT_NAME}: {error}")
+
+    def _show_panel(self, *, current=None, call=None, case=None):
         from .ida_capture import capture_current
         from .ida_panel import AssayPanel
 
         if self.panel is None:
             self.panel = AssayPanel()
-        current = ida_kernwin.get_current_widget()
+        if current is None:
+            current = ida_kernwin.get_current_widget()
         title = ida_kernwin.get_widget_title(current) if current else None
         widget_type = ida_kernwin.get_widget_type(current) if current else None
         self.panel.note_code_view(current)
         source = title if widget_type in (ida_kernwin.BWN_DISASM, ida_kernwin.BWN_PSEUDOCODE) else None
         first_open = self.panel.widget is None
         message = None
-        if title != PRODUCT_NAME:
+        if call is not None:
+            self.panel.load(case, call=call)
+        elif title != PRODUCT_NAME:
             try:
                 self.panel.load(capture_current(), from_pseudocode=widget_type == ida_kernwin.BWN_PSEUDOCODE)
             except Exception as error:
@@ -73,11 +95,19 @@ class AssayView:
 _native_views: dict[int, AssayView] = {}
 
 
-def run_view(key: int) -> bool:
+def _view(key: int) -> AssayView:
     view = _native_views.get(key)
     if view is None:
         view = _native_views[key] = AssayView()
-    return view.run(0)
+    return view
+
+
+def run_view(key: int) -> bool:
+    return _view(key).run(0)
+
+
+def open_call(key: int, address: int, kind: int, title: str) -> None:
+    _view(key).open_call(address, kind, ida_kernwin.find_widget(title))
 
 
 def release_view(key: int) -> None:

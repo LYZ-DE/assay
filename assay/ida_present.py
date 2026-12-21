@@ -2,6 +2,16 @@
 
 from .case import number
 
+AUTO_TARGETS = 8
+
+
+def internal_target(result):
+    """Use the annotated entry, never infer a function from an arbitrary outside PC."""
+    stop = (result or {}).get("stop", {})
+    if stop.get("import") or stop.get("ida_context", {}).get("target_kind") != "internal_function":
+        return None
+    return outside_target(result)
+
 
 def replay_notes(report: dict) -> list[str]:
     """Explain verification gaps consistently across the three candidate dialogs."""

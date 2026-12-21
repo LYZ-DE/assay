@@ -41,6 +41,7 @@ def _caption(node, root):
 
 
 class GraphView(QtWidgets.QWidget):
+    wide = False
     selected = QtCore.Signal(int)
     activated = QtCore.Signal()
 
@@ -65,7 +66,7 @@ class GraphView(QtWidgets.QWidget):
         self.hover = None
         self.graph = graph
         unit = max(16, self.fontMetrics().height())
-        self.multi = graph["first_round"] < graph["round"]
+        self.multi = "round" in graph and graph["first_round"] < graph["round"]
         self.columns = []
         self.result_index = graph["root"]
         if compact:
@@ -73,6 +74,11 @@ class GraphView(QtWidgets.QWidget):
             self.choose(focus if focus in self.cards else self.result_index)
             return
         w, h = (9 if self.multi else 10) * unit, 5 * unit
+        if "comparison" in graph["nodes"][graph["root"]]:
+            w, h = max(176, w), max(108, h)
+        if self.wide:
+            w, h = max(192, w), 86 if "comparison" in graph["nodes"][graph["root"]] else 72
+            unit = 14
         self.cards = {i: QtCore.QRectF(x * (w + 2.5 * unit), y * (h + 1.25 * unit), w, h)
                       for i, x, y in _positions(graph)}
         self.bounds = QtCore.QRectF()
@@ -100,7 +106,7 @@ class GraphView(QtWidgets.QWidget):
                 path.lineTo(end)
             else:
                 path.cubicTo(start + span, end - span, end)
-            kind = edge.get("cross_round")
+            kind = edge.get("cross_round") or edge.get("cross_call")
             if kind:
                 carried[a] = kind
                 if kind == "memory":
@@ -110,13 +116,18 @@ class GraphView(QtWidgets.QWidget):
         self.labels = {}
         for i, node in enumerate(graph["nodes"]):
             caption, role = _caption(node, i == graph["root"])
+            if "round" not in graph and node["status"] == "initial_register":
+                caption = "初始寄存器"
             if i in carried and role in ("op", "input"):
                 role = carried[i]
             if self.multi and "round" in node:
                 caption = f"{node['round']}轮  " + caption.removeprefix("结果  ")
             elif "sequence" in node:
                 caption += f"   #{node['sequence']}"
-            self.labels[i] = caption, node["target"] if node["status"] != "constant" else "立即数", role
+            target = node["target"] if node["status"] != "constant" else "立即数"
+            if "frame_label" in node:
+                target = f"{target}  ·  {node['frame_label']}"
+            self.labels[i] = caption, target, role
         self.choose(focus)
 
     def choose(self, index):
@@ -143,7 +154,8 @@ class GraphView(QtWidgets.QWidget):
             self.hover = None
             indices = sorted(self.cards, key=lambda i: (self.cards[i].x(), self.cards[i].y()))
             step = 1 if event.key() in (Qt.Key.Key_Right, Qt.Key.Key_Down) else -1
-            self.choose(indices[(indices.index(self.focus) + step) % len(indices)])
+            self.choose(indices[(indices.index(self.focus) + step) % len(indices)]
+                        if self.focus in self.cards else indices[0])
             return
         super().keyPressEvent(event)
 
@@ -220,6 +232,7 @@ class LoopGraphDialog(QtWidgets.QDialog):
         apply_style(self, self.colors)
         self.page, self.report = page, report
         self.destination = None
+        self.pinned = None
         self.focus_index = 0
         self.anchors = []
         self.timer = QtCore.QTimer(self)
@@ -327,6 +340,10 @@ class LoopGraphDialog(QtWidgets.QDialog):
         self.chain_button = QtWidgets.QPushButton("跨轮追踪")
         self.chain_button.clicked.connect(self._chain)
         footer.addWidget(self.chain_button)
+        self.pin = QtWidgets.QPushButton("停靠到 IDA")
+        self.pin.setToolTip("在 IDA 中逐轮查看，联动汇编和伪代码")
+        self.pin.clicked.connect(self._pin)
+        footer.addWidget(self.pin)
         self.assembly = QtWidgets.QPushButton("定位汇编")
         self.pseudo = QtWidgets.QPushButton("F5 伪代码")
         self.pseudo.setShortcut(Qt.Key.Key_F5)
@@ -369,7 +386,7 @@ class LoopGraphDialog(QtWidgets.QDialog):
         self.copy.setEnabled(False)
         for button in self.tabs.buttons():
             button.setEnabled(False)
-        for button in (self.assembly, self.pseudo, self.chain_button, self.expand):
+        for button in (self.assembly, self.pseudo, self.chain_button, self.expand, self.pin):
             button.setEnabled(False)
         self.scan = self.recorder.search_batches(first_sequence=window.start, last_sequence=window.end)
         self.timer.start(0)
@@ -395,6 +412,7 @@ class LoopGraphDialog(QtWidgets.QDialog):
         self.chain_button.setToolTip("从本轮结果追踪，可先选中入口寄存器或内存读取" if self.chain_button.isEnabled()
                                     else "需要能核对寄存器或内存输入的结果")
         self.graph = graph
+        self.pin.setEnabled(bool(graph["nodes"]))
         self.program = graph["pseudocode"]
         self.tabs.button(0).setEnabled(bool(self.program.get("stages")))
         self.tabs.button(1).setEnabled(True)
@@ -542,6 +560,11 @@ class LoopGraphDialog(QtWidgets.QDialog):
             self.destination = dialog.destination
             self.accept()
         dialog.deleteLater()
+
+    def _pin(self):
+        self.pinned = dict(graph=self.graph, focus=self.focus_index, compact=self.tabs.checkedId() == 0,
+                           depth=self.depth.value())
+        self.accept()
 
     def _jump(self, mode):
         if self.offset is not None:

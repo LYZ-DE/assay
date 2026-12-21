@@ -1,10 +1,11 @@
 import os
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from assay.case import Case, Span
+from assay.case import Case, Span, case_dir
 from assay.model_solver import _apply_inputs, solve_model
 from assay.models import list_models, load_model, parse_model, save_model
 from assay.run_config import RunConfig
@@ -39,6 +40,25 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(load_model(model_id), model)
         self.assertEqual(list_models()[0]["model_id"], model_id)
         self.assertEqual(model.request()["constraints"], [])
+
+    def test_stored_model_uses_the_same_validation_as_a_new_model(self):
+        model = parse_model(MODEL, case=CASE, buffers=CONFIG.buffers)
+        model_id = save_model(model)
+        path = case_dir() / "models" / f"{model_id}.json"
+        document = model.describe()
+        document["fields"][0]["size"] = 2
+        path.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "大小与类型"):
+            load_model(model_id)
+        self.assertEqual(list_models(), [])
+
+    def test_raw_requests_share_the_model_collection_limits(self):
+        from assay.models import MAX_FIELDS, MAX_CONDITIONS, MAX_AVOID
+        from assay.path_solver import normalize_request
+
+        for key, limit in (("inputs", MAX_FIELDS), ("constraints", MAX_CONDITIONS), ("avoid", MAX_AVOID)):
+            with self.subTest(collection=key), self.assertRaisesRegex(ValueError, key):
+                normalize_request(CASE, {"find": OK, key: [None] * (limit + 1)})
 
     def test_conditions_become_solver_constraints(self):
         model = parse_model({**MODEL, "conditions": [{"field": "key", "relation": "eq", "value": "0x41"}]},

@@ -252,6 +252,13 @@ class LoopPage:
         current = self.rounds[number]
         return _round_graph(current.body, current.entry, self._arch, self._target_offset, number, self.period)
 
+    def read_contexts(self, trace):
+        """Load just this window, yielding control between trace batches."""
+        for batch in trace.search_batches(first_sequence=self.start, last_sequence=self.end):
+            self.rows.extend(row for _, row in batch)
+            yield None
+        return self.contexts(trace.initial_registers)
+
     def contexts(self, initial):
         """Reconstruct round boundaries, including the preceding round for cross-page links."""
         state, rows = self._context(initial)
@@ -322,8 +329,12 @@ class GraphRequest:
 
     def build(self, initial, arch):
         contexts = self.window.contexts(initial) if self.window else self.page.rounds
-        body = [event for n in range(self.first, self.number + 1) for event in contexts[n].body]
-        return _round_graph(body, contexts[self.first].entry, arch, self.offset, self.number, self.page.period)
+        return graph_from_rounds(contexts, self.first, self.number, arch, self.offset)
+
+
+def graph_from_rounds(contexts, first, number, arch, offset):
+    body = [event for n in range(first, number + 1) for event in contexts[n].body]
+    return _round_graph(body, contexts[first].entry, arch, offset, number, len(contexts[number].body))
 
 
 def load_window(trace_id, window):

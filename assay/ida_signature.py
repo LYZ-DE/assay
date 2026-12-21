@@ -11,7 +11,7 @@ import ida_typeinf
 from .angr_backend import MAX_ARGS
 from .case import Case
 from .engine import ARCHITECTURES
-from .parameters import ParameterTemplate
+from .parameters import MAX_BUFFERS, ParameterTemplate
 
 
 DECOMPILER_TIMEOUT_MS = 2000
@@ -106,7 +106,67 @@ def detect_signature(case: Case) -> FunctionSignature:
     return _from_prototype(case, prototype, guessed=guessed)
 
 
-def decompile_signature(case: Case) -> FunctionSignature:
+def trial_signature(case: Case) -> FunctionSignature:
+    """Prefer recorded types, then try Hex-Rays even for IDA's guessed void()."""
+    if case.is_selection or case.debugger_stack is not None:
+        return FunctionSignature("manual", "试运行需要完整函数，请选择函数入口。")
+    signature = detect_signature(case)
+    if signature.status != "stored" and signature.allow_positional:
+        try:
+            inferred = decompile_signature(case, trial=True)
+        except (ImportError, RuntimeError, ValueError) as error:
+            if not signature.parameters:
+                return FunctionSignature("manual", f"未能确认参数。{error}", allow_positional=True)
+        else:
+            if inferred.status != "manual" or not inferred.allow_positional or not signature.parameters:
+                signature = inferred
+    if sum(p.is_pointer for p in signature.parameters) > MAX_BUFFERS:
+        return FunctionSignature("manual", f"试运行最多分配 {MAX_BUFFERS} 个缓冲区，请手动设置参数。",
+                                 allow_positional=True)
+    return signature
+
+
+def _trial_pointers(case, signature, cfunc):
+    """Identify simple *(T *)(arg + local) uses in a guessed prototype only."""
+    import ida_hexrays as h
+
+    arguments = {idx: position for position, idx in enumerate(cfunc.argidx)}
+    parameters = list(signature.parameters)
+    if len(arguments) != len(parameters):
+        return signature
+    inferred = set()
+
+    class Dereferences(h.ctree_visitor_t):
+        def visit_expr(self, expr):
+            if expr.op != h.cot_ptr or expr.x.op != h.cot_cast:
+                return 0
+            address = expr.x.x
+            if address.op == h.cot_add:
+                # Two arguments in the same address leave the base ambiguous.
+                offset = address.y
+                if offset.op in (h.cot_postinc, h.cot_postdec):
+                    offset = offset.x
+                if offset.op != h.cot_num and (offset.op != h.cot_var or offset.v.idx in arguments):
+                    return 0
+                address = address.x
+            if address.op != h.cot_var or address.v.idx not in arguments:
+                return 0
+            index = arguments[address.v.idx]
+            item = parameters[index]
+            if not item.is_pointer and item.bits == ARCHITECTURES[case.arch].bits:
+                parameters[index] = Parameter(item.name, str(expr.x.type), item.bits, False, True)
+                inferred.add(index + 1)
+            return 0
+
+    Dereferences(h.CV_FAST).apply_to(cfunc.body, None)
+    note = "参数由 Hex-Rays 推测，请核对参数类型。"
+    if inferred:
+        indices = "、".join(map(str, sorted(inferred)))
+        note = f"根据 Hex-Rays 解引用推测参数 {indices} 为指针，请核对。"
+    return FunctionSignature("guessed", note, tuple(parameters), True)
+
+
+def decompile_signature(case: Case, *, trial=False) -> FunctionSignature:
     """Ask the decompiler for a candidate type for the captured entry."""
     import ida_hexrays
 
@@ -127,7 +187,10 @@ def decompile_signature(case: Case) -> FunctionSignature:
             if failure.code == ida_hexrays.MERR_TIMEOUT:
                 raise RuntimeError("反编译识别超时。可按调用约定手填参数。")
             raise RuntimeError("Hex-Rays 未得到可用的签名。可按调用约定手填参数。")
-        return _from_prototype(case, prototype, guessed=True)
+        signature = _from_prototype(case, prototype, guessed=True)
+        if trial and signature.status == "guessed":
+            return _trial_pointers(case, signature, result)
+        return signature
     finally:
         ida_hexrays.set_decompiler_timeout(previous)
 

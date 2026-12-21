@@ -18,6 +18,7 @@ class ScopeHighlight(ida_kernwin.UI_Hooks):
         self._start: int | None = None
         self._end: int | None = None
         self._current: int | None = None
+        self._graph_pc: int | None = None
         self._pseudocode_views: set[str] = set()
         self._active = False
         self._execution = None
@@ -119,8 +120,21 @@ class ScopeHighlight(ida_kernwin.UI_Hooks):
             if self._active:
                 self._refresh_views()
 
+    def set_graph_pc(self, address: int | None) -> None:
+        """The graph selection is independent of the running session's PC."""
+        if self._graph_pc == address:
+            return
+        self._graph_pc = address
+        if self._active:
+            ida_kernwin.refresh_idaview_anyway()
+            for title in self._pseudocode_views:
+                widget = ida_kernwin.find_widget(title)
+                if widget is not None:
+                    ida_kernwin.refresh_custom_viewer(widget)
+
     def clear(self) -> None:
         self.set_execution(None)
+        self._graph_pc = None
         self._starts = self._ends = ()
         self._function_entry = None
         self._start = self._end = self._current = None
@@ -180,6 +194,8 @@ class ScopeHighlight(ida_kernwin.UI_Hooks):
 
     def _line_color(self, addresses):
         # One pseudocode line can represent several non-contiguous instructions.
+        if self._graph_pc in addresses:
+            return ida_kernwin.CK_EXTRA4
         if self._current in addresses:
             return ida_kernwin.CK_EXTRA3
         if self._start in addresses:
@@ -230,7 +246,9 @@ class ScopeHighlight(ida_kernwin.UI_Hooks):
                 return
             for row, line in visible:
                 addresses = locations.get(row, set())
-                if coverage.divergence and coverage.divergence[0] in addresses:
+                if self._graph_pc in addresses:
+                    color = ida_kernwin.CK_EXTRA4
+                elif coverage.divergence and coverage.divergence[0] in addresses:
                     color = ida_kernwin.CK_EXTRA2
                 elif coverage.selected and coverage.selected[0] in addresses:
                     color = ida_kernwin.CK_EXTRA3

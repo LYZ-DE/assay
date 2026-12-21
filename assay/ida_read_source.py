@@ -19,6 +19,7 @@ class ReadSourceDialog(QtWidgets.QDialog):
         self.resize(660, 285)
         self.trace_event, self.recorder = event, recorder
         self.destination = None
+        self.pinned = None
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._advance)
@@ -63,7 +64,10 @@ class ReadSourceDialog(QtWidgets.QDialog):
 
         dialog = ValueHistoryDialog(self, self.recorder, self.trace_event, self.access.currentIndex() + 1)
         dialog.exec()
-        if dialog.destination is not None:
+        if dialog.pinned:
+            self.pinned = dialog.pinned
+            self.accept()
+        elif dialog.destination is not None:
             self.destination = dialog.destination
             self.accept()
         dialog.deleteLater()

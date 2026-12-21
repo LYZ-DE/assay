@@ -422,6 +422,14 @@ class Session:
         self.breakpoints = set(breakpoints)
         self.probes = probes
 
+    def copy_run_controls(self, source):
+        """Retain configured observation and stop points when expanding the same code scope."""
+        self.configure(list(source.breakpoints), list(source.probes))
+        self.set_checkpoints(source.checkpoints)
+        self.set_watched_branches(source.watched_branches)
+        self.set_branch_assertions(source.branch_assertions)
+        self.set_forced_branches(source.forced_branches)
+
     def _branch_target(self, address: int, target: int, label: str) -> None:
         if not within(self.code, address, 1):
             raise ValueError(f"{label}的地址 {address:#x} 必须在已捕获代码内。")
@@ -550,7 +558,7 @@ class Session:
         if self.executed >= self.budget:
             self._stop("instruction_limit")
             return
-        if self._deadline is not None and not self.executed & 0xFF and monotonic() >= self._deadline:
+        if self._deadline is not None and (trace is not None or not self.executed & 0xFF) and monotonic() >= self._deadline:
             self._stop("timeout")
             return
         self.executed += 1

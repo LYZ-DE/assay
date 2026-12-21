@@ -20,6 +20,7 @@ from assay.trace_query import list_comparisons, query_trace
 from assay.trace_source import trace_source
 from assay.trace_values import trace_values
 from assay.trace_loops import trace_loop
+from assay.trace_loop_compare import trace_loop_compare
 from assay.trace_chain import trace_chain
 from assay.verification import DEFAULT_BATCH_INSTRUCTIONS
 from assay.wasm import DEFAULT_FUEL
@@ -34,6 +35,12 @@ class ArgumentBuffer(TypedDict):
     index: int
     data_hex: NotRequired[str]
     size: NotRequired[int]
+
+
+class StackFill(TypedDict):
+    index: int
+    offset: int
+    data_hex: str
 
 
 class Checkpoints(TypedDict, total=False):
@@ -247,6 +254,37 @@ async def assay_analysis_request(request_id: str) -> dict[str, Any]:
     return load_request(request_id)
 
 
+@tool(title="Preview or try a function with examples or direct caller constants")
+async def assay_trial(address: str | None = None, instance_id: str | None = None,
+                      preview_only: bool = False, instructions: int = 10_000,
+                      timeout_ms: int = 250, call_site: str | None = None,
+                      site_offset: int = 0, stack_fills: list[StackFill] | None = None) -> dict[str, Any]:
+    """Use a recorded or inferred prototype for a whole function.
+
+    Set preview_only to inspect signature, ABI locations and open_options without creating a session.
+    On x64 previews list direct call_sites. Page with next_site_offset as site_offset.
+    Pass one call_site to use its constants, read-only data or reconstructed caller stack arrays.
+    Omit address with call_site to resolve the callee from that x64 direct CALL alone.
+    setup_paths lists bounded static predecessor paths, with via ordered back from CALL.
+    Match arguments[].path_values[].path to setup_paths[].path for alternative sources.
+    Only a common value is filled. Never infer feasibility or combine conflicting paths.
+    source_stack_offset is relative to RSP immediately before CALL. stack_fragments records
+    the final writes by byte range, with sources in transfer order. Unknown bytes are never zero-filled.
+    For a selected call_site, stack_fills can supply an unknown fragment using its 1-based argument
+    index, 0-based buffer offset and exact data_hex. Report supplied_hex separately from observed bytes.
+    arguments[].sources lists the supplying instructions. source_address refers to the IDB,
+    buffer to an independent guest copy. candidate_buffer has only an inferred length.
+    Partial recovery returns needs_input without executing. Only after checking inferred sizes,
+    pass candidate_open_options to assay_open if provided. Omit call_site for synthetic examples.
+    Edit open_options and pass them to assay_open with the same instance_id for custom inputs.
+    needs_input means no execution occurred. Otherwise check stop, outputs and trace_id after a run.
+    The examples do not recover caller values. Close the returned session with assay_state when done.
+    """
+    return await _invoke("trial", instance_id, address=address, preview_only=preview_only,
+                         instructions=instructions, timeout_ms=timeout_ms, call_site=call_site, site_offset=site_offset,
+                         stack_fills=stack_fills)
+
+
 @tool(title="Open an IDA function or saved run configuration in Unicorn")
 async def assay_open(address: str | None = None, end: str | None = None,
                      registers: dict[str, str] | None = None, buffers: list[Buffer] | None = None,
@@ -345,7 +383,7 @@ async def assay_save_parameter_template(name: str, arch: str, abi: str, args: li
 async def assay_run(session_id: str, instructions: int = 10_000, timeout_ms: int = 250,
                     trace_limit: int = 64, instance_id: str | None = None,
                     register_trace: list[str] | None = None, save_trace: bool = False,
-                    full_trace: bool = False) -> dict[str, Any]:
+                    full_trace: bool = False, record_values: bool = False) -> dict[str, Any]:
     """Continue or single-step. Pass register_trace=[] for general registers and flags, or list names to track.
 
     Each register trace row has the instruction address, post-instruction PC, completion status and value changes.
@@ -358,10 +396,18 @@ async def assay_run(session_id: str, instructions: int = 10_000, timeout_ms: int
     default integer registers are collected for the saved trace while the response stays compact.
     Set full_trace to stream all instruction rows from this bounded invocation to a saved trace.
     Earlier instructions in a resumed session are marked omitted. trace_limit still caps inline events.
+    Set record_values for a separate trace with operands, registers, synthetic stack and argument
+    buffers. This supersedes save_trace/full_trace and requires no ongoing continuous recording.
+    outputs includes configured inputs, a normal return if observed and net buffer changes during
+    this invocation. Use outputs.return.sequence or changes[].sequence with assay_trace_values
+    and trace_id. last_change only identifies a register delta. A missing sequence has no verified
+    writer. Check omitted_ranges and truncated before quoting previews.
     """
     save_options = {"save_trace": True} if save_trace else {}
     if full_trace:
         save_options["full_trace"] = True
+    if record_values:
+        save_options["record_values"] = True
     return await _invoke("run", instance_id, session_id=session_id, instructions=instructions,
                          timeout_ms=timeout_ms, trace_limit=trace_limit, register_trace=register_trace, **save_options)
 
@@ -437,17 +483,26 @@ async def assay_verify_batch(cases: list[VerificationCase], session_id: str | No
 async def assay_include_target(session_id: str, instance_id: str | None = None,
                                instructions: int = 10_000, timeout_ms: int = 250, trace_limit: int = 64,
                                register_trace: list[str] | None = None, save_trace: bool = False,
-                               full_trace: bool = False) -> dict[str, Any]:
+                               full_trace: bool = False, max_targets: int = 1,
+                               record_values: bool = False) -> dict[str, Any]:
     """Recover a session that stopped with outside_code at an internal target.
 
     This call includes the one target reported by the last stop and restarts the guest with
     its original fixed arguments, buffer bytes and register overrides, using the same session ID.
     A target IDA never turned into a function is included as the run of defined code around it,
     so a call into such code no longer ends the replay.
-    Breakpoints and probes are preserved. Further out-of-range stops are reported normally.
+    Breakpoints and probes are preserved. Set max_targets (1–32, default 1) to follow further
+    IDA-confirmed internal function entries. Limits apply per replay. Check included_targets,
+    target_limit_reached and the final stop. Set record_values to save the final replay for
+    assay_trace_values with typed operations, registers, argument buffers and synthetic stack.
+    It supersedes save_trace and full_trace. Captured debugger stacks are excluded.
+    Read outputs for configured inputs, observed return and changed argument bytes. Pass
+    their sequence and the final trace_id to assay_trace_values to inspect the computation.
     Pass save_trace for the output window or full_trace for every instruction row in this bounded replay.
     """
     trace_options = {"full_trace": True} if full_trace else {}
+    if max_targets != 1 or record_values:
+        trace_options.update(max_targets=max_targets, record_values=record_values)
     return await _invoke("include_and_run", instance_id, session_id=session_id, instructions=instructions,
                          timeout_ms=timeout_ms, trace_limit=trace_limit, register_trace=register_trace,
                          save_trace=save_trace, **trace_options)
@@ -489,7 +544,8 @@ async def assay_record(session_id: str, action: str,
     Set stack=true separately to record synthetic stack accesses relative to the initial SP.
     Set arguments=true to capture unambiguous argument buffers without manually configuring probes.
     For assay_trace_values, use registers mode with both stack and arguments enabled.
-    Finish publishes a trace_id. Use status for recording progress or a limit/error.
+    Finish publishes a trace_id. With registers mode and arguments enabled it also summarizes
+    outputs across recorded steps while the execution is intact. Use status for progress.
     """
     return await _invoke("record", instance_id, session_id=session_id, action=action, mode=mode,
                          register_trace=register_trace, memory=memory, stack=stack, arguments=arguments)
@@ -604,7 +660,8 @@ async def assay_trace_source(trace_id: str, sequence: int, read_index: int = 1,
 
 @tool(title="Explain a recorded integer calculation across registers and memory")
 async def assay_trace_values(trace_id: str, sequence: int, target: str = "output",
-                             read_index: int = 1, instance_id: str | None = None) -> dict[str, Any]:
+                             read_index: int = 1, instance_id: str | None = None,
+                             max_windows: int = 4) -> dict[str, Any]:
     """Trace an x86/x64 output or one recorded read back through its operands.
 
     Set target="output" for the instruction result or target="read" with a 1-based read_index.
@@ -617,13 +674,42 @@ async def assay_trace_values(trace_id: str, sequence: int, target: str = "output
     When present, expression.simplified.text contains a reduced form with optional named
     temporaries. Its steps use zero-based node indices. expression.text retains the original
     unless original_omitted is set, in which case it contains the reduced form.
-    A partial result has gaps. A read without a recorded writer is an observation, not proof of
-    initial input. The window covers up to 4096 instructions and the result up to 64 nodes.
+    For recorded near calls, calls[].sequence identifies the dynamic call, parent_call the
+    enclosing one. nodes[].call_sequence and transfers[].from/to (zero-based node indices)
+    link observed register or memory dependencies across calls. A transfer alone does not
+    establish an ABI argument or return type. A partial result has gaps.
+    A read without a recorded writer is an observation, not proof of
+    initial input. Start with 4096 instructions and extend only for unresolved earlier sources.
+    max_windows (1–16, default 4) bounds this search. If present, retry with next_max_windows
+    and the same sequence, target and read_index. The result contains up to 64 nodes.
     """
-    options = dict(trace_id=trace_id, sequence=sequence, target=target, read_index=read_index)
+    options = dict(trace_id=trace_id, sequence=sequence, target=target, read_index=read_index,
+                   max_windows=max_windows)
     if instance_id is None:
         return await asyncio.to_thread(trace_values, **options)
     return await _invoke("trace_values", instance_id, **options)
+
+
+@tool(title="Compare recorded values across two loop executions")
+async def assay_trace_loop_compare(left_trace_id: str, right_trace_id: str,
+                                   left_sequence: int | None = None, right_sequence: int | None = None,
+                                   round_number: int | None = None, graph: bool = False,
+                                   target_offset: int | None = None, instance_id: str | None = None) -> dict[str, Any]:
+    """Find the first measured read, write or general register result difference in two folded loops.
+
+    Omit sequences for unique loops. On choose_group, use the returned side and candidates to
+    select the original group start sequence. Only the first 32 candidates are listed.
+    Check compared_rounds, stop and missing before interpreting first_difference or first_by_kind.
+    detail defaults to the first differing round, otherwise round 1. With graph=true, select an
+    optional 1-based target_offset. Node value is the left value, comparison holds the right sample.
+    A null graph means the two slices could not be paired. Observed differences do not prove causality.
+    """
+    options = dict(left_trace_id=left_trace_id, right_trace_id=right_trace_id,
+                   left_sequence=left_sequence, right_sequence=right_sequence, round_number=round_number,
+                   graph=graph, target_offset=target_offset)
+    if instance_id is None:
+        return await asyncio.to_thread(trace_loop_compare, **options)
+    return await _invoke("trace_loop_compare", instance_id, **options)
 
 
 @tool(title="Compare two shared Assay traces")

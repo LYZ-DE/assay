@@ -25,6 +25,10 @@ def trace_decoder(case):
         if ida_ua.decode_insn(insn, ea) != size:
             return None
         name = insn.get_canon_mnem().lower()
+        if name == "call" and insn.ops[0].type != ida_ua.o_far:
+            return "call"
+        if name in ("ret", "retn"):
+            return "ret"
         if name in ("cmp", "test", "nop", "endbr32", "endbr64") or name.startswith("j"):
             return "pass"
         tokens = [name]

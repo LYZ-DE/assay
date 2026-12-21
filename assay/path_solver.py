@@ -5,9 +5,16 @@ from time import monotonic
 
 from .angr_backend import ARCHITECTURES, _StateStop, _pin_expression, pin_summary, prepare_state
 from .case import number
+from .models import MAX_AVOID, MAX_FIELDS, MAX_CONDITIONS
 
 
 def normalize_request(case, request):
+    if not isinstance(request, dict) or "find" not in request:
+        raise ValueError("请求需要目标地址。")
+    for key, limit in (("avoid", MAX_AVOID), ("inputs", MAX_FIELDS), ("constraints", MAX_CONDITIONS)):
+        items = request.get(key, [])
+        if not isinstance(items, list) or len(items) > limit:
+            raise ValueError(f"{key} 必须为列表，最多 {limit} 项。")
     goal = number(request["find"])
     avoid = [number(value) for value in request.get("avoid", [])]
     code = [(span.start, span.end) for span in case.spans if span.kind == "code"]

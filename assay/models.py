@@ -86,7 +86,7 @@ def _field(raw, writable: list[tuple[int, int]] | None) -> Field:
     if not isinstance(raw, dict) or not {"name", "address", "type"} <= raw.keys() <= _FIELD_FIELDS:
         raise ValueError("字段需要名称、地址和类型，可选大小、字节序与取值范围。")
     kind = raw["type"]
-    if kind not in _FIELD_TYPES:
+    if not isinstance(kind, str) or kind not in _FIELD_TYPES:
         raise ValueError(f"字段类型支持 {', '.join(sorted(_FIELD_TYPES))}。")
     name = _text(raw["name"], "字段名称", 64)
     address = number(raw["address"])
@@ -94,7 +94,7 @@ def _field(raw, writable: list[tuple[int, int]] | None) -> Field:
     if type(size) is not int or (kind == "bytes" and not 1 <= size <= 4096) or (kind != "bytes" and size != int(kind[1:]) // 8):
         raise ValueError(f"字段 {name} 的大小与类型 {kind} 不一致。")
     endian = raw.get("endian", "little")
-    if endian not in {"little", "big"}:
+    if not isinstance(endian, str) or endian not in {"little", "big"}:
         raise ValueError("字节序应为 little 或 big。")
     limit = 255 if kind == "bytes" else (1 << (size * 8)) - 1
     minimum = number(raw.get("minimum", 0))
@@ -131,8 +131,11 @@ def parse_model(value, *, case: Case | None = None, buffers: tuple[Span, ...] = 
     find = number(value["find"])
     if code is not None and find != case.end and not any(start <= find < end for start, end in code):
         raise ValueError(f"目标地址 {find:#x} 不在已捕获代码中，请先纳入对应范围。")
-    avoid = tuple(number(item) for item in value.get("avoid", []))
-    if len(avoid) > MAX_AVOID or find in avoid:
+    raw_avoid = value.get("avoid", [])
+    if not isinstance(raw_avoid, list) or len(raw_avoid) > MAX_AVOID:
+        raise ValueError(f"最多声明 {MAX_AVOID} 个避开地址。")
+    avoid = tuple(number(item) for item in raw_avoid)
+    if find in avoid:
         raise ValueError("避开地址不能包含目标地址，且最多 16 个。")
     for address in avoid:
         if code is not None and not any(start <= address < end for start, end in code):
@@ -145,12 +148,12 @@ def parse_model(value, *, case: Case | None = None, buffers: tuple[Span, ...] = 
     for raw in raw_conditions:
         if not isinstance(raw, dict) or raw.keys() != _CONDITION_FIELDS:
             raise ValueError("条件需要字段名、比较方式和数值。")
-        field = names.get(raw["field"])
+        field = names.get(raw["field"]) if isinstance(raw["field"], str) else None
         if field is None:
             raise ValueError(f"条件引用了未声明的字段 {raw['field']!r}。")
         if field.type == "bytes":
             raise ValueError(f"字段 {field.name} 是字节串，不能作为整数条件。")
-        if raw["relation"] not in _RELATIONS:
+        if not isinstance(raw["relation"], str) or raw["relation"] not in _RELATIONS:
             raise ValueError(f"比较方式支持 {', '.join(sorted(_RELATIONS))}。")
         conditions.append(Condition(field.name, raw["relation"], number(raw["value"])))
     instructions = value.get("instructions", 10_000)
@@ -168,13 +171,7 @@ def save_model(model: Model) -> str:
 
 def load_model(model_id: str) -> Model:
     document = load_record(_CATEGORY, model_id, limit=MAX_MODEL_BYTES, label="Model")
-    return Model(document["name"],
-                 tuple(Field(item["name"], number(item["address"]), item["size"], item["type"], item["endian"],
-                             number(item["minimum"]), number(item["maximum"])) for item in document["fields"]),
-                 number(document["find"]), tuple(number(item) for item in document["avoid"]),
-                 tuple(Condition(item["field"], item["relation"], number(item["value"]))
-                       for item in document["conditions"]),
-                 document["instructions"], document["timeout_ms"])
+    return parse_model(document)
 
 
 def list_models(limit: int = 32) -> list[dict]:

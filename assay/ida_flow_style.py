@@ -124,12 +124,12 @@ def overview(view, stages):
     """Arrange a stage per row, with the initial state to the left of the iterations."""
     graph = view.graph
     columns = graph["round"] - graph["first_round"] + 1
-    width, height = 202, 82
-    dx, dy = 275, 127
+    width, height, dx, dy = (274, 52, 350, 78) if view.wide else (202, 82, 275, 127)
     view.columns = [(i * dx, "起始状态" if not i else f"第 {graph['first_round'] + i - 1} 轮")
                     for i in range(columns + 1)]
     view.cards, view.links, view.labels = {}, [], {}
-    view.bounds = Rect(-24, -66, columns * dx + width + 48, (len(stages) - 1) * dy + height + 92)
+    top, bottom = (38, 8) if view.wide else (66, 26)
+    view.bounds = Rect(-24, -top, columns * dx + width + 48, (len(stages) - 1) * dy + height + top + bottom)
     slots = {s["name"]: s for s in stages}
     for i, stage in enumerate(stages):
         name = stage["name"]
@@ -194,6 +194,9 @@ def paint_flow(view, painter):
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
     painter.setTransform(view.mapping())
     for x, title in view.columns:
+        if view.wide:
+            _text(painter, Rect(x, -36, 274, 30), title, c["mute"], font(16, True))
+            continue
         _text(painter, Rect(x, -52, 202, 32), title, c["mute"], font(15, True))
         painter.setPen(QtGui.QPen(Color(c["rule"]), 1))
         painter.drawLine(Point(x, -12), Point(x + 202, -12))
@@ -222,6 +225,17 @@ def paint_flow(view, painter):
         painter.drawRoundedRect(rect, 6, 6)
         x, y, w, h = rect.getRect()
         inner = w - 24
+        if view.columns and view.wide:
+            value = node["value"] or "?"
+            size = min(21, int(146 / (.56 * len(value))))
+            _text(painter, Rect(x+12, y+2, inner-146, 26), label, color, font(15, True, True))
+            _text(painter, Rect(x+w-158, y+2, 146, 26), value, c["ink"], font(size, True, True),
+                  Qt.AlignmentFlag.AlignRight)
+            _text(painter, Rect(x+12, y+27, inner-70, 22), caption, c["mute"], font(14, False, True))
+            if "sequence" in node:
+                _text(painter, Rect(x+w-78, y+27, 66, 22), f"#{node['sequence']}", c["mute"],
+                      font(13, False, True), Qt.AlignmentFlag.AlignRight)
+            continue
         label_width = inner
         if "sequence" in node and view.columns:
             seq = f"#{node['sequence']}"
@@ -232,6 +246,15 @@ def paint_flow(view, painter):
                   seq, c["mute"], face, Qt.AlignmentFlag.AlignRight)
         _text(painter, Rect(x+12, y+3, label_width, h*.3), label, color, font(14, True, True))
         value = node["value"] or "?"
+        if "comparison" in node:
+            other = node["comparison"]["value"] or "?"
+            if value != other:
+                size = min(17, int(inner / (.56 * (2 + max(len(value), len(other))))))
+                for line, (side, sample, tone) in enumerate((("A", value, "op"), ("B", other, "memory"))):
+                    _text(painter, Rect(x+12, y+h*(.29+.20*line), inner, h*.21),
+                          f"{side}  {sample}", c[tone], font(size, True, True))
+                _text(painter, Rect(x+12, y+h*.70, inner, h*.27), caption, c["mute"], font(13, False, True))
+                continue
         size = min(22, int(inner / (.56 * len(value))))
         _text(painter, Rect(x+12, y+h*.31, inner, h*.36), value, c["ink"], font(size, True, True))
         _text(painter, Rect(x+12, y+h*.65, inner, h*.31), caption, c["mute"], font(14, False, True))

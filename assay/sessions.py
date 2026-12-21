@@ -31,11 +31,15 @@ class _TraceSpool:
         self.error = None
         self.max_rows = max_rows
         self.last_status = None
+        self.outputs = None
 
     def finish_batch(self) -> None:
         if self.error is None:
             try:
                 self.recorder.append(self.rows, omitted=self.previous)
+                if self.outputs is not None:
+                    for row in self.rows:
+                        self.outputs.observe(row)
                 self.previous = 0
             except (OSError, ValueError) as error:
                 # A storage error must leave the guest's stop result intact.
@@ -71,6 +75,7 @@ class _Recording:
     result: dict | None = None
     final: dict[str, str] | None = None
     ended: str | None = None
+    outputs: dict | None = None
 
     def summary(self) -> dict:
         recorder = self.spool.recorder
@@ -242,15 +247,22 @@ class Sessions:
 
     def run(self, session_id: str, instructions: int = 10_000, timeout_ms: int = 250,
             trace_limit: int = 64, register_trace: list[str] | None = None, *,
-            save_trace: bool = False, full_trace: bool = False) -> dict[str, Any]:
+            save_trace: bool = False, full_trace: bool = False, record_values: bool = False) -> dict[str, Any]:
         with self._lock:
             session = self._get(session_id)
             previous = self._instructions_dispatched.get(session_id, 0)
             recording = self._recordings.get(session_id)
             active = recording if recording is not None and recording.ended is None else None
-            result = self._run_guest(session, instructions, timeout_ms, trace_limit,
-                                     register_trace, save_trace, previous, full_trace=full_trace,
-                                     recording=active, provenance=self._provenance(session_id, session))
+            provenance = self._provenance(session_id, session)
+            if record_values:
+                if active is not None:
+                    raise ValueError("Finish the ongoing recording before starting a separate value trace")
+                result = self._record_replay(session, instructions, timeout_ms, trace_limit, register_trace,
+                                             previous, provenance)
+            else:
+                result = self._run_guest(session, instructions, timeout_ms, trace_limit,
+                                         register_trace, save_trace, previous, full_trace=full_trace,
+                                         recording=active, provenance=provenance)
             total = previous + result["instructions_dispatched"]
             self._instructions_dispatched[session_id] = total
             if active is not None:
@@ -283,6 +295,9 @@ class Sessions:
             if action == "finish":
                 if recording is None:
                     raise ValueError("This session has no recording to finish")
+                if recording.ended is None and recording.result and recording.spool.outputs:
+                    recording.outputs = recording.spool.outputs.report(
+                        session, recording.result["stop"], total=recording.spool.sequence)
                 return self._finish_recording(session_id, recording)
             if action != "start":
                 raise ValueError("Recording action must be start, status, or finish")
@@ -296,22 +311,51 @@ class Sessions:
                 raise ValueError("Flow recordings do not accept register selection")
             if session.reason not in RESUMABLE_STOPS and session.reason != "ready":
                 raise ValueError(f"Session stopped with {session.reason}; reset it before recording")
-            initial = session.read_trace_registers(register_trace or []) if mode == "registers" else {}
             previous = self._instructions_dispatched.get(session_id, 0)
-            trace_id, path = create_trace_path()
-            case = replace(session.case, spans=(*session.case.spans, *session.extra))
-            decoder = self._record_decoder(case) if mode == "registers" else None
-            recorder = TraceRecorder(case, directory=path.parent, max_bytes=MAX_RECORD_BYTES, decode=decoder)
-            recording = _Recording(_TraceSpool(recorder, previous, max_rows=MAX_RECORD_ROWS), trace_id, path,
-                                   mode, tuple(initial), initial if previous == 0 else None, memory, stack,
-                                   arguments and bool(session.argument_buffers),
-                                   self._provenance(session_id, session))
+            recording = self._new_recording(session, previous, mode, register_trace, memory, stack, arguments,
+                                            self._provenance(session_id, session))
             self._recordings[session_id] = recording
             return recording.summary()
+
+    def _new_recording(self, session, previous, mode, register_trace, memory, stack, arguments, provenance):
+        from .run_outputs import RunOutputs
+
+        initial = session.read_trace_registers(register_trace or []) if mode == "registers" else {}
+        outputs = RunOutputs(session, previous=previous) if mode == "registers" and arguments else None
+        trace_id, path = create_trace_path()
+        case = replace(session.case, spans=(*session.case.spans, *session.extra))
+        decoder = self._record_decoder(case) if mode == "registers" else None
+        recorder = TraceRecorder(case, directory=path.parent, max_bytes=MAX_RECORD_BYTES, decode=decoder)
+        spool = _TraceSpool(recorder, previous, max_rows=MAX_RECORD_ROWS)
+        spool.outputs = outputs
+        return _Recording(spool, trace_id, path, mode, tuple(initial), initial if previous == 0 else None,
+                          memory, stack, arguments and bool(session.argument_buffers), provenance)
 
     @staticmethod
     def _record_decoder(case):
         return None
+
+    def _record_replay(self, session, instructions, timeout_ms, trace_limit, register_trace,
+                       previous=0, provenance=None):
+        recording = self._new_recording(session, previous, "registers", None, False,
+                                        session.case.debugger_stack is None, True, provenance)
+        try:
+            result = self._run_guest(session, instructions, timeout_ms, trace_limit, register_trace,
+                                     False, recording=recording)
+            total = previous + result["instructions_dispatched"]
+            self._update_recording(recording, session, result, total)
+            result["outputs"] = recording.outputs or recording.spool.outputs.report(session, result["stop"], total=total)
+            try:
+                saved = self._save_recording(recording)
+            except (ValueError, OSError) as error:
+                result["trace_save_error"] = str(error)
+            else:
+                result["saved_trace"] = saved
+                if "trace_id" in saved:
+                    result["trace_id"] = saved["trace_id"]
+            return result
+        finally:
+            recording.spool.recorder.close()
 
     @staticmethod
     def _update_recording(recording: _Recording, session: Session, result: dict, total: int) -> None:
@@ -329,8 +373,19 @@ class Sessions:
             recording.ended = "incomplete_instruction"
         elif not result["stop"]["can_resume"]:
             recording.ended = result["reason"]
+        if recording.ended and spool.outputs:
+            recording.outputs = spool.outputs.report(session, result["stop"], total=total)
 
     def _finish_recording(self, session_id: str, recording: _Recording) -> dict:
+        result = self._save_recording(recording)
+        if recording.outputs:
+            result["outputs"] = recording.outputs
+        recording.spool.recorder.close()
+        del self._recordings[session_id]
+        return result
+
+    @staticmethod
+    def _save_recording(recording: _Recording) -> dict:
         recorder = recording.spool.recorder
         result = recording.summary()
         if recorder.retained and recording.result is not None:
@@ -344,8 +399,6 @@ class Sessions:
                           final_registers=recording.final, stop_summary=stop["stop"],
                           provenance=recording.provenance, recording=metadata)
             result["trace_id"] = recording.trace_id
-        recorder.close()
-        del self._recordings[session_id]
         return {**result, "active": False}
 
     @staticmethod
@@ -394,7 +447,10 @@ class Sessions:
                 recording.spool.record(row)
 
             sink = both
+        # A wall-clock interrupt inside a dispatch leaves its writes unconfirmed and
+        # ends a continuous trace. Value recordings check time at instruction boundaries.
         return session.run(instructions, timeout_ms, trace_limit, register_trace=register_trace,
+                           inline_timeout=recording.spool.outputs is not None,
                            register_trace_sink=sink, sink_registers=names, capture_memory=recording.memory,
                            capture_stack=recording.stack, capture_arguments=recording.arguments)
 

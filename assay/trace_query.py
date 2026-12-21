@@ -5,7 +5,8 @@ import os
 import re
 import stat
 from bisect import bisect_right
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from heapq import nsmallest
 from itertools import chain, islice
 from pathlib import Path
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 from .abi import MAX_CALL_ARGS
 from .case import MAX_ADDRESS, MAX_SPANS, case_dir
+from .trace_file import TraceSearch
 from .trace_folding import fold_batches
 from .trace_stack import touches_stack
 
@@ -339,6 +341,63 @@ def _indexed_start(stream, index, first, data_start, snapshot, total):
     if _snapshot_stat(stream) != snapshot:
         raise ValueError("Shared trace changed while reading its sequence index")
     return candidate
+
+
+@dataclass(frozen=True)
+class TraceTarget:
+    name: str
+    arch: str
+    abi: str
+
+
+class SavedTrace(TraceSearch):
+    """A read-only view of an exported trace. Offsets include its JSON header."""
+
+    @property
+    def snapshot(self):
+        return self._snapshot
+
+    def __init__(self, stream):
+        self._spool = stream
+        self._snapshot = _snapshot_stat(stream)
+        header = _json_line(stream, MAX_HEADER_BYTES, "trace header")
+        self._data_start = stream.tell()
+        self._index = header.get("sequence_index")
+        self.summary = _summary(header)
+        case = self.summary["case"]
+        self.case = TraceTarget(case["name"], case["arch"], case["abi"])
+        self.initial_registers = self.summary.get("initial_registers", {})
+        self.retained = self.summary["retained"]
+        self.omitted = self.summary["omitted"]
+        self._names = set(self.summary["register_names"])
+        if self.retained and self._data_start == self._snapshot[2]:
+            raise ValueError("轨迹中缺少指令记录。")
+
+    def _search_range(self, offset, first_sequence):
+        if _snapshot_stat(self._spool) != self._snapshot:
+            raise ValueError("轨迹文件已更改，请重新打开。")
+        start = self._data_start
+        if first_sequence is not None:
+            start = _indexed_start(self._spool, self._index, first_sequence, start,
+                                   self._snapshot, self.summary["total"])
+        return max(offset, start), self._snapshot[2]
+
+    def _read_record(self):
+        raw = _json_line(self._spool, MAX_ROW_BYTES, "trace row")
+        sequence = _uint(raw.get("sequence"), "Trace sequence", minimum=1, maximum=self.summary["total"])
+        address = _address(raw.get("address"), "Instruction address")
+        return _row(raw, sequence, address, self._names, None)
+
+
+@contextmanager
+def open_saved_trace(source: str | Path):
+    """Open a local file or shared trace ID for the lifetime of a history view."""
+    with ExitStack() as stack:
+        if isinstance(source, str) and _TRACE_ID.fullmatch(source.lower()):
+            stream, _ = stack.enter_context(_open_trace(source.lower()))
+        else:
+            stream = stack.enter_context(Path(source).open("rb"))
+        yield SavedTrace(stream)
 
 
 def _matching_rows(stream, size, result, first, last, pc, register, stack_offset, stack_size):

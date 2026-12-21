@@ -1,4 +1,6 @@
 #include <ida.hpp>
+#include <bytes.hpp>
+#include <idp.hpp>
 #include <expr.hpp>
 #include <kernwin.hpp>
 #include <loader.hpp>
@@ -11,6 +13,7 @@ static_assert(IDA_SDK_VERSION == 950, "Build this release with the IDA 9.5 SDK."
 namespace
 {
 constexpr size_t mount_only = 1;
+constexpr char call_action[] = "assay:open-call";
 constexpr char product_name[] = "Assay";
 int module_anchor;
 
@@ -51,9 +54,56 @@ bool eval_python(const qstring &code, qstring &error)
   return python->eval_snippet(code.c_str(), &error);
 }
 
-struct assay_t final : plugmod_t
+struct assay_t final : plugmod_t, event_listener_t
 {
   bool has_view = false;
+  struct call_handler_t final : action_handler_t
+  {
+    assay_t &owner;
+    explicit call_handler_t(assay_t &plugin) : owner(plugin) {}
+    action_state_t idaapi update(action_update_ctx_t *ctx) override
+    {
+      return supported(ctx) ? AST_ENABLE : AST_DISABLE;
+    }
+    int idaapi activate(action_activation_ctx_t *ctx) override
+    {
+      return supported(ctx) && owner.dispatch(0, ctx);
+    }
+  } call_handler{*this};
+
+  assay_t()
+  {
+    if (!is_idaq())
+      return;
+    const action_desc_t action = ACTION_DESC_LITERAL_PLUGMOD(
+        call_action, "从当前调用点仿真", &call_handler, this, nullptr,
+        "载入被调函数和本次调用的参数", -1);
+    if (register_action(action))
+      hook_event_listener(HT_UI, this);
+  }
+
+  static bool supported(const action_ctx_base_t *ctx)
+  {
+    if (!ctx || (ctx->widget_type != BWN_DISASM && ctx->widget_type != BWN_PSEUDOCODE)
+        || !inf_is_64bit() || PH.id != PLFM_386)
+      return false;
+    return ctx->widget_type == BWN_PSEUDOCODE
+        || (ctx->widget_type == BWN_DISASM && ctx->cur_ea != BADADDR
+            && is_code(get_flags(ctx->cur_ea)) && get_byte(ctx->cur_ea) == 0xe8);
+  }
+
+  ssize_t idaapi on_event(ssize_t code, va_list args) override
+  {
+    if (code == ui_finish_populating_widget_popup)
+    {
+      auto *widget = va_arg(args, TWidget *);
+      auto *popup = va_arg(args, TPopupMenu *);
+      auto *ctx = va_arg(args, const action_activation_ctx_t *);
+      if (supported(ctx))
+        attach_action_to_popup(widget, popup, call_action, "Assay/");
+    }
+    return 0;
+  }
 
   ~assay_t() override
   {
@@ -67,6 +117,11 @@ struct assay_t final : plugmod_t
   }
 
   bool idaapi run(size_t arg) override
+  {
+    return dispatch(arg, nullptr);
+  }
+
+  bool dispatch(size_t arg, const action_activation_ctx_t *ctx)
   {
     qstring path, code, error;
     if (!dll_path_hex(path))
@@ -82,7 +137,18 @@ struct assay_t final : plugmod_t
     {
       has_view = true;
       const auto key = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(this));
-      code.cat_sprnt("__import__('assay.ida_entry', fromlist=['run_view']).run_view(%llu)\n", key);
+      if (ctx)
+      {
+        qstring title, encoded;
+        get_widget_title(&title, ctx->widget);
+        for (size_t i = 0; i < title.length(); ++i)
+          encoded.cat_sprnt("%02x", unsigned(static_cast<unsigned char>(title[i])));
+        code.cat_sprnt("__import__('assay.ida_entry', fromlist=['open_call']).open_call("
+                       "%llu, %llu, %d, bytes.fromhex('%s').decode())\n",
+                       key, static_cast<unsigned long long>(ctx->cur_ea), int(ctx->widget_type), encoded.c_str());
+      }
+      else
+        code.cat_sprnt("__import__('assay.ida_entry', fromlist=['run_view']).run_view(%llu)\n", key);
     }
     if (eval_python(code, error))
       return true;
@@ -103,7 +169,7 @@ plugmod_t *idaapi init()
 plugin_t PLUGIN =
 {
   IDP_INTERFACE_VERSION,
-  PLUGIN_MULTI,
+  PLUGIN_MULTI | PLUGIN_FIX,
   init,
   nullptr,
   nullptr,

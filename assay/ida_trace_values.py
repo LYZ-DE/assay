@@ -2,9 +2,8 @@
 
 from PySide6 import QtCore, QtWidgets
 
-from .trace_query import MAX_SCAN_ROWS
 from .trace_source import reads
-from .trace_values import explain_values, has_output, location
+from .trace_values import DEFAULT_WINDOWS, ValueSearch, has_output, location
 
 
 VALUE_STATUS_LABELS = {
@@ -29,7 +28,9 @@ class ValueHistoryDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.recorder, self.trace_event = recorder, event
         self.destination = None
-        self.rows = []
+        self.pinned = None
+        self.search = ValueSearch(recorder, event["sequence"])
+        self.max_windows = DEFAULT_WINDOWS
         self.setWindowTitle(f"计算过程 · 第 {event['sequence']:,} 条指令")
         self.resize(760, 480)
         root = QtWidgets.QVBoxLayout(self)
@@ -85,6 +86,12 @@ class ValueHistoryDialog(QtWidgets.QDialog):
         self.note.setWordWrap(True)
         root.addWidget(self.note)
         buttons = QtWidgets.QDialogButtonBox()
+        self.more = buttons.addButton("继续回查", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        self.more.clicked.connect(self._more)
+        self.more.hide()
+        self.pin = buttons.addButton("停靠数据流图", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        self.pin.setEnabled(False)
+        self.pin.clicked.connect(self._pin)
         self.locate = buttons.addButton("查看指令", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         self.locate.setEnabled(False)
         self.locate.clicked.connect(self._jump)
@@ -92,50 +99,55 @@ class ValueHistoryDialog(QtWidgets.QDialog):
         buttons.addButton("关闭", QtWidgets.QDialogButtonBox.ButtonRole.RejectRole)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
-        end = event["sequence"]
-        self.scan = recorder.search_batches(first_sequence=max(1, end - MAX_SCAN_ROWS + 1), last_sequence=end)
         self.timer = QtCore.QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._advance)
+        self.target.currentIndexChanged.connect(self._start)
+        self._start()
+
+    def _more(self):
+        self.max_windows = self.report["next_max_windows"]
+        self._start()
+
+    def _start(self):
+        index = self.target.currentData()
+        self.scan = self.search.scan("read" if index else "output", index or 1, self.max_windows)
+        self.more.hide()
+        self.pin.setEnabled(False)
+        self.locate.setEnabled(False)
+        self.tree.clear()
+        self.expression.clear()
+        self.copy_expression.setEnabled(False)
+        self.original.hide()
+        self.reductions.hide()
+        self.bindings.hide()
+        self.result.clear()
+        self.note.setText("正在读取轨迹…")
         self.timer.start(0)
 
     def _advance(self):
         try:
-            batch = next(self.scan, None)
+            first = next(self.scan)
+        except StopIteration as done:
+            self.report = done.value
+            self._display()
+            return
         except (OSError, ValueError) as error:
             self.note.setText(f"读取轨迹失败。{error}")
             return
-        if batch is not None:
-            self.rows.extend(row for _, row in batch)
-            self.timer.start(0)
-            return
-        self.target.currentIndexChanged.connect(self._display)
-        self._display()
+        self.note.setText(f"正在向前回查至第 {first:,} 条…")
+        self.timer.start(0)
 
     def _display(self):
-        self.tree.clear()
-        self.copy_expression.setEnabled(False)
-        self.expression.clear()
         with QtCore.QSignalBlocker(self.original):
             self.original.setChecked(False)
-        self.original.hide()
-        self.reductions.hide()
         self.reductions.menu().clear()
         self.expression.setToolTip("")
         self.binding_items = []
         self.expression.setPlaceholderText("无法还原表达式")
         self.bindings.clear()
-        self.bindings.hide()
-        self.result.clear()
-        index = self.target.currentData()
-        try:
-            self.report = explain_values(self.rows, self.recorder.initial_registers, self.recorder.case.arch,
-                                         self.trace_event["sequence"], target="read" if index else "output",
-                                         read_index=index or 1)
-        except ValueError as error:
-            self.note.setText(str(error))
-            return
-        instructions = {r["sequence"]: r.get("disassembly") for r in self.rows}
+        self.more.setVisible("next_max_windows" in self.report)
+        instructions = {r["sequence"]: r.get("disassembly") for r in self.search.rows}
         items, depths = [], []
         for node in self.report["nodes"]:
             parent = node["parent"]
@@ -148,8 +160,9 @@ class ValueHistoryDialog(QtWidgets.QDialog):
             label = VALUE_STATUS_LABELS[node["status"]]
             if node["status"] == "computed" and node["operation"].startswith("mov "):
                 label = "传送吻合"
+            scope = f"调用 #{node['call_sequence']}  ·  " if "call_sequence" in node else ""
             values = [target, node["value"] or "—", label,
-                      f"#{seq}   {instruction}" if seq and node["status"] != "constant" else ""]
+                      f"{scope}#{seq}   {instruction}" if seq and node["status"] != "constant" else ""]
             item = QtWidgets.QTreeWidgetItem(self.tree if parent is None else items[parent], values)
             item.setData(0, QtCore.Qt.ItemDataRole.UserRole, seq)
             for col, value in enumerate(values):
@@ -158,6 +171,8 @@ class ValueHistoryDialog(QtWidgets.QDialog):
         depth = max(depths, default=1)
         self.tree.setIndentation(max(6, min(14, 156 // depth)))
         self.tree.expandAll()
+        self.items = items
+        self.pin.setEnabled(bool(items))
         for col in range(3):
             self.tree.resizeColumnToContents(col)
             self.tree.setColumnWidth(col, min(self.tree.columnWidth(col) + 8, 250))
@@ -169,6 +184,20 @@ class ValueHistoryDialog(QtWidgets.QDialog):
         self.note.setText(note + f"从结果向下查看操作数，双击跳转。回查从第 {self.report['first_sequence']} 条开始，"
                           "未见更早写入时只显示实际读值。")
         self._show_expression(items)
+        if self.report.get("calls"):
+            detail = f"{len(self.report['calls'])} 次调用，{len(self.report['transfers'])} 处跨调用传值。"
+            self.note.setText(detail + self.note.text())
+        if "next_max_windows" in self.report:
+            self.note.setText(f"已查第 {self.report['first_sequence']:,}–{self.report['sequence']:,} 条。"
+                              "部分来源可能更早，点「继续回查」读取前面的记录。")
+
+    def _pin(self):
+        from .graph_location import value_pin
+
+        selected = self.tree.currentItem()
+        focus = self.items.index(selected) if selected else 0
+        self.pinned = value_pin(self.report, self.search.rows, self.target.currentData(), focus)
+        self.accept()
 
     def _show_expression(self, items):
         expr = self.report["expression"]

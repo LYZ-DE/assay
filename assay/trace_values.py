@@ -1,13 +1,18 @@
 """Explain one observed x86 integer value from typed operands and recorded accesses."""
 
+from bisect import bisect_left
+
+from .trace_calls import CallFrames
 from .trace_expression import expression_report
 from .trace_terms import BINARY, MOVES, UNARY, calculate, input_tokens
-from .trace_query import MAX_LIMIT, MAX_SCAN_ROWS, query_trace
+from .trace_query import MAX_SCAN_ROWS, _validate_trace_id, open_saved_trace
 from .trace_source import ReadSource, reads
 from .trace_stack import stack_location
 
 _MEMORY = {"m1", "m2", "m4", "m8"}
 MAX_NODES = 64
+DEFAULT_WINDOWS = 4
+MAX_WINDOWS = 16
 
 
 def _aliases(arch):
@@ -74,6 +79,8 @@ class _History:
         self.rows, self.initial, self.first = rows, initial, first
         self.aliases = _aliases(arch)
         self.indices = {r["sequence"]: i for i, r in enumerate(rows)}
+        self.frames = CallFrames(rows) if any(r.get("operation") == "call" for r in rows) else None
+        self.operands = {}
         self.nodes = []
         self.partial = False
         self.expanded = {}
@@ -117,9 +124,22 @@ class _History:
                 return self.stop(j, parent, reg, "gap")
             expected -= 1
             _, args = _operation(row)
-            if row.get("operation", "").startswith("push ") and base not in ("rsp", "esp"):
+            if self.frames and row["sequence"] in self.frames.gaps:
+                return self.stop(j, parent, reg, "gap")
+            if self.frames and row["sequence"] in self.frames.boundaries:
+                if base in ("rsp", "esp") or base in row["changes"]:
+                    return self.stop(j, parent, reg, "unsupported")
                 continue
+            if base not in ("rsp", "esp") and base not in row["changes"]:
+                operation = row.get("operation", "")
+                if operation.startswith("push "):
+                    continue
+                saved = self.aliases.get(operation.removeprefix("pop ")) if operation.startswith("pop ") else None
+                if saved and saved[0] != base:
+                    continue
             if not args and row.get("operation") != "pass":
+                if row.get("operation") == "ret" and self.first > 1 and base not in ("rsp", "esp"):
+                    return self.stop(j, parent, reg, "window_limit")
                 return self.stop(j, parent, reg, "unsupported")
             dest = self.aliases.get(args[0]) if args else None
             if dest and dest[0] == base:
@@ -136,7 +156,7 @@ class _History:
             if base in row["changes"]:
                 return self.stop(j, parent, reg, "unsupported")
         if expected:
-            return self.stop(None, parent, reg, "window_limit" if self.first > 1 else "gap")
+            return self.stop(None, parent, reg, "window_limit" if expected == self.first - 1 else "gap")
         if base not in self.initial:
             return self.stop(None, parent, reg, "unrecorded")
         value = (int(self.initial[base], 16) >> shift) & ((1 << bits) - 1)
@@ -178,7 +198,11 @@ class _History:
 
     def operand(self, i, token, parent):
         if token in self.aliases:
-            return self.register_input(i, token, parent)
+            child = len(self.nodes)
+            value = self.register_input(i, token, parent)
+            if self.frames and value is not None and child < len(self.nodes):
+                self.operands[child] = token, value
+            return value
         if token in _MEMORY:
             accesses = reads(self.rows[i])
             if len(accesses) == 1 and accesses[0]["size"] == int(token[1:]):
@@ -207,6 +231,10 @@ class _History:
         else:
             return self.stop(i, parent, dst, "unrecorded")
         if value is None:
+            # A same-value assignment may have no delta anywhere in the loaded suffix.
+            if (dst in self.aliases and self.first > 1 and self.rows[0]["sequence"] == self.first
+                    and self.aliases[dst][0] in self.initial):
+                return self.stop(i, parent, target, "window_limit")
             return self.stop(i, parent, target, "unrecorded")
         n = self.node(i, parent, target, value, "computed")
         if n is None:
@@ -234,12 +262,13 @@ class _History:
             self.partial = True
 
 
-def explain_values(rows, initial, arch, sequence, *, target="output", read_index=1, include_term=False):
+def explain_values(rows, initial, arch, sequence, *, target="output", read_index=1, include_term=False,
+                   first_sequence=None):
     if arch not in ("x86", "x86_64"):
         raise ValueError("Calculation history requires x86 or x86-64")
     if not rows or rows[-1]["sequence"] != sequence or rows[-1]["status"] != "completed":
         raise ValueError("Choose an available, completed instruction")
-    first = max(1, sequence - MAX_SCAN_ROWS + 1)
+    first = first_sequence if first_sequence is not None else max(1, sequence - MAX_SCAN_ROWS + 1)
     history = _History(rows, initial, arch, first)
     if target == "read":
         history.read(len(rows) - 1, None, read_index)
@@ -247,21 +276,56 @@ def explain_values(rows, initial, arch, sequence, *, target="output", read_index
         history.output(len(rows) - 1)
     else:
         raise ValueError("Choose read or output")
-    return {"status": "partial" if history.partial else "observed", "first_sequence": first,
+    boundaries = history.frames.describe(history.nodes, history.operands) if history.frames else {}
+    return {**boundaries, "status": "partial" if history.partial else "observed", "first_sequence": first,
             "sequence": sequence, "nodes": history.nodes, "node_limit": MAX_NODES,
             "expression": expression_report(history.nodes, history.aliases, history.partial, include_term=include_term)}
 
 
-def trace_values(trace_id, sequence, *, target="output", read_index=1):
-    if type(sequence) is not int or sequence < 1:
-        raise ValueError("Choose a positive instruction sequence")
-    cursor, rows = None, []
-    while True:
-        page = query_trace(trace_id, cursor=cursor, first_sequence=max(1, sequence - MAX_SCAN_ROWS + 1),
-                           last_sequence=sequence, limit=MAX_LIMIT)
-        rows.extend(page["rows"])
-        cursor = page["next_cursor"]
-        if cursor is None:
-            summary = page["summary"]
-            return explain_values(rows, summary.get("initial_registers", {}), summary["case"]["arch"],
-                                  sequence, target=target, read_index=read_index)
+class ValueSearch:
+    """Grow a cached suffix only when an operand runs into its left boundary."""
+
+    def __init__(self, trace, sequence):
+        if type(sequence) is not int or sequence < 1:
+            raise ValueError("Choose a positive instruction sequence")
+        self.trace, self.sequence = trace, sequence
+        self.first = sequence + 1
+        self.rows = []
+        self.windows = 0
+
+    def scan(self, target, read_index, max_windows):
+        if type(max_windows) is not int or not 1 <= max_windows <= MAX_WINDOWS:
+            raise ValueError(f"max_windows must be between 1 and {MAX_WINDOWS}")
+        count = 1
+        while True:
+            first = max(1, self.sequence - count * MAX_SCAN_ROWS + 1)
+            if first < self.first:
+                prefix = []
+                for batch in self.trace.search_batches(first_sequence=first, last_sequence=self.first - 1):
+                    prefix.extend(row for _, row in batch)
+                    yield first
+                self.rows[:0] = prefix
+                self.first = first
+            start = bisect_left(self.rows, first, key=lambda row: row["sequence"])
+            report = explain_values(self.rows[start:], self.trace.initial_registers, self.trace.case.arch, self.sequence,
+                                    target=target, read_index=read_index, first_sequence=first)
+            self.windows = (self.sequence - first) // MAX_SCAN_ROWS + 1
+            report["windows"] = self.windows
+            if first == 1 or not any(n["status"] == "window_limit" for n in report["nodes"]):
+                return report
+            if count >= max_windows:
+                if count < MAX_WINDOWS:
+                    report["next_max_windows"] = min(MAX_WINDOWS, count * 2)
+                return report
+            count = min(max_windows, count * 2)
+
+
+def trace_values(trace_id, sequence, *, target="output", read_index=1, max_windows=DEFAULT_WINDOWS):
+    _validate_trace_id(trace_id)
+    with open_saved_trace(trace_id) as trace:
+        scan = ValueSearch(trace, sequence).scan(target, read_index, max_windows)
+        try:
+            while True:
+                next(scan)
+        except StopIteration as done:
+            return done.value

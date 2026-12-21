@@ -19,6 +19,92 @@ def run_code(instructions, args=(), buffers=()):
     return rows, initial
 
 
+def test_nested_calls_transfer_arguments_and_results():
+    # outer(x) -> middle(x ^ 0x33) -> inner(x ^ 0x33 ^ 15)
+    code = bytes.fromhex("83 f1 33 e8 04 00 00 00 83 c0 05 c3 "
+                         "83 f1 0f e8 04 00 00 00 83 c0 0b c3 89 c8 83 f0 12 c3")
+    case = Case("x86_64", "win64", 0x1000, 0x1000 + len(code), (Span(0x1000, code, "code"),), "nested")
+    session = Session(case, args=(10,))
+    initial = session.read_trace_registers([])
+    run = session.run(100, register_trace=[], capture_stack=True)
+    assert run["reason"] == "returned"
+    rows = run["register_trace"][:-1]
+    ops = ("xor ecx 0x33", "call", "xor ecx 0xf", "call", "mov eax ecx", "xor eax 0x12",
+           "ret", "add eax 0xb", "ret", "add eax 0x5")
+    for seq, (row, op) in enumerate(zip(rows, ops, strict=True), 1):
+        row.update(sequence=seq, operation=op)
+    report = explain_values(rows, initial, "x86_64", 10)
+    assert report["expression"]["value"] == hex((10 ^ 0x33 ^ 15 ^ 18) + 16)
+    assert [(c["sequence"], c["parent_call"], c["return_sequence"]) for c in report["calls"]] == [
+        (2, None, 9), (4, 2, 7)]
+    assert [(t["register"], t["value"]) for t in reversed(report["transfers"])] == [
+        ("ecx", "0x39"), ("ecx", "0x36"), ("eax", "0x24"), ("eax", "0x2f")]
+    from assay.graph_location import location_request, value_pin
+    pin = value_pin(report, rows)
+    inner = report["transfers"][1]["from"]
+    query = location_request(pin, inner)
+    assert query["tool"] == "assay_trace_values" and query["arguments"]["sequence"] == 10
+    assert query["location"]["call_sequence"] == 4 and query["location"]["sequence"] == 6
+    assert explain_values(rows[:6], initial, "x86_64", 6)["status"] == "observed"
+    rows[6]["next_pc"] = "0x1234"
+    assert explain_values(rows, initial, "x86_64", 10)["status"] == "partial"
+
+
+def test_observe_both_directions_through_a_shared_buffer():
+    # *arg = 41; bump(arg); return *arg;
+    code = bytes.fromhex("c7 01 29 00 00 00 e8 03 00 00 00 8b 01 c3 83 01 09 c3")
+    case = Case("x86_64", "win64", 0x1000, 0x1000 + len(code), (Span(0x1000, code, "code"),), "buffer")
+    session = Session(case, (Span(0x3000, bytes(4096), "buffer"),), args=(0x3000,))
+    initial = session.read_trace_registers([])
+    result = session.run(100, register_trace=[], capture_stack=True, capture_arguments=True)
+    assert result["reason"] == "returned"
+    rows = result["register_trace"][:-1]
+    ops = ("mov m4 0x29", "call", "add m4 0x9", "ret", "mov eax m4")
+    for seq, (row, op) in enumerate(zip(rows, ops, strict=True), 1):
+        row.update(sequence=seq, operation=op)
+    report = explain_values(rows, initial, "x86_64", 5, target="read")
+    assert report["expression"]["value"] == "0x32"
+    nodes = report["nodes"]
+    assert [(nodes[e["from"]]["sequence"], nodes[e["to"]]["sequence"], e["read_size"])
+            for e in report["transfers"]] == [(3, 5, 4), (1, 3, 4)]
+
+
+def test_long_trace_reaches_earlier_buffer_write_and_replays_pinned_read(monkeypatch, tmp_path):
+    from assay.graph_location import location_request, value_pin
+    from assay.trace_file import save_trace
+    from assay.trace_query import create_trace_path
+    from assay.trace_values import trace_values
+
+    monkeypatch.setenv("ASSAY_CASE_DIR", str(tmp_path))
+    # Store the argument, spend 5,000 instructions counting down, reload and add 7.
+    code = bytes.fromhex("89 11 ba c4 09 00 00 ff ca 75 fc 8b 01 83 c0 07 c3")
+    case = Case("x86_64", "win64", 0x1000, 0x1011, (Span(0x1000, code, "code"),), "long")
+    session = Session(case, (Span(0x3000, bytes(4096), "buffer"),), args=(0x3000, 41))
+    initial = session.read_trace_registers([])
+    rows = []
+    # Build the same history on slow machines even if a recording spans multiple time slices.
+    while len(rows) < 5005:
+        run = session.run(1024, timeout_ms=1000, inline_timeout=True, capture_arguments=True,
+                          register_trace_sink=rows.append)
+        if run["reason"] == "returned":
+            break
+        assert run["stop"]["can_resume"] and run["instructions_dispatched"]
+    assert run["reason"] == "returned" and len(rows) == 5005
+    ops = {0: "mov m4 edx", 2: "mov edx 0x9c4", 7: "dec edx", 9: "pass",
+           11: "mov eax m4", 13: "add eax 0x7", 16: "ret"}
+    for seq, row in enumerate(rows, 1):
+        row.update(sequence=seq, operation=ops[int(row["address"], 16) - 0x1000])
+    tid, path = create_trace_path()
+    save_trace(path, case, rows, register_names=list(initial), initial_registers=initial, omitted=0, status="returned")
+    short = trace_values(tid, 5003, target="read", max_windows=1)
+    assert short["next_max_windows"] == 2 and short["status"] == "partial"
+    report = trace_values(tid, 5003, target="read", max_windows=short["next_max_windows"])
+    assert report["first_sequence"] == 1 and report["nodes"][1]["sequence"] == 1
+    pin = dict(value_pin(report, rows, 1), source=tid)
+    assert trace_values(**location_request(pin, 1)["arguments"]) == report
+    assert trace_values(tid, 5004)["expression"]["value"] == "0x30"
+
+
 def test_overlapping_writes_are_connected_to_their_own_operands():
     rows, initial = run_code([
         ("48 83 ec 28", "sub rsp 0x28"),

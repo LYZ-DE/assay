@@ -13,10 +13,10 @@ def _accesses(item, kind):
 
 
 class LoopDialog(QtWidgets.QDialog):
-    def __init__(self, parent, recorder, group):
+    def __init__(self, parent, recorder, group, *, last_graph=False):
         super().__init__(parent)
         self.recorder, self.group = recorder, group
-        self.destination = self.report = None
+        self.destination = self.report = self.pinned = None
         self.setWindowTitle(f"循环归纳  ·  {group['iterations']:,} 轮 × {group['period']} 条指令")
         self.resize(870, 510)
         root = QtWidgets.QVBoxLayout(self)
@@ -37,6 +37,8 @@ class LoopDialog(QtWidgets.QDialog):
         self.first.setPrefix("从第 ")
         self.first.setSuffix(f" / {group['iterations']} 轮")
         self.first.setKeyboardTracking(False)
+        if last_graph:
+            self.first.setValue(max(1, group["iterations"] - PAGE_ROUNDS + 1))
         self.first.valueChanged.connect(self._load)
         self.previous.clicked.connect(lambda: self.first.setValue(max(1, self.first.value() - PAGE_ROUNDS)))
         self.following.clicked.connect(lambda: self.first.setValue(self.report["next_round"]))
@@ -93,6 +95,7 @@ class LoopDialog(QtWidgets.QDialog):
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._advance)
         self._load()
+        self.select_last = self.open_graph = last_graph
 
     def _last_round(self):
         last = self.group["iterations"]
@@ -105,7 +108,7 @@ class LoopDialog(QtWidgets.QDialog):
 
     def _load(self):
         self.timer.stop()
-        self.select_last = False
+        self.select_last = self.open_graph = False
         self.report = None
         self.target.setEnabled(False)
         self.previous.setEnabled(self.first.value() > 1)
@@ -132,6 +135,12 @@ class LoopDialog(QtWidgets.QDialog):
             self.timer.start(0)
             return
         self._describe()
+        if self.open_graph:
+            self.open_graph = False
+            if self.graph_button.isEnabled():
+                self._graph()
+            elif self.report:
+                self.summary.setText("此轨迹缺少可追溯的整数运算，已定位末轮。")
 
     def _describe(self):
         selected = max(0, self.table.currentRow())
@@ -258,7 +267,10 @@ class LoopDialog(QtWidgets.QDialog):
         dialog = LoopGraphDialog(self, self.recorder, self.page, self.report, number)
         dialog.exec()
         self.table.setCurrentCell(dialog.number.value() - self.page.first, 0)
-        if dialog.destination:
+        if dialog.pinned:
+            self.pinned = dialog.pinned
+            self.accept()
+        elif dialog.destination:
             self.destination = dialog.destination
             self.accept()
         dialog.deleteLater()

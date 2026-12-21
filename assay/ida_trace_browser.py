@@ -1,4 +1,4 @@
-"""Browse the private recording without exporting it or touching the guest."""
+"""Browse live and saved recordings without touching the guest."""
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -26,6 +26,8 @@ def memory_lines(row):
 
 
 class TraceBrowser(QtCore.QObject):
+    pin_requested = QtCore.Signal(object)
+
     def __init__(self, page, table, mono, jump, compare_actions, jump_assembly):
         super().__init__(page)
         self.table, self.mono, self.jump = table, mono, jump
@@ -73,6 +75,7 @@ class TraceBrowser(QtCore.QObject):
         for action in compare_actions:
             menu.addAction(action)
         self.compare.setMenu(menu)
+        self.compare.setVisible(bool(compare_actions))
         tools.addWidget(self.search, 1)
         for item in (self.register, self.source, self.pseudo, self.compare):
             tools.addWidget(item)
@@ -147,7 +150,11 @@ class TraceBrowser(QtCore.QObject):
                 for name in sorted(names):
                     self.register.addItem(name.upper(), name)
             self.recorder = recorder
-        self.recent = list(recent)
+        # Archives have no live tail. Start at the first page, with loops folded.
+        self.recent = None if recent is None else list(recent)
+        if self.recent is None and recorder is not None:
+            with QtCore.QSignalBlocker(self.fold):
+                self.fold.setChecked(True)
         active = bool(recorder and recorder.retained) and not running
         self.search.setEnabled(active)
         self.register.setEnabled(active)
@@ -159,7 +166,7 @@ class TraceBrowser(QtCore.QObject):
             self._filter()
         else:
             self.pager.hide()
-            self._display(self.recent, latest=True)
+            self._display(self.recent or [], latest=True)
             self.pseudo.setEnabled(False)
 
     def _filter(self, *, delay=0):
@@ -174,7 +181,7 @@ class TraceBrowser(QtCore.QObject):
         self.info.setToolTip("")
         self.fold.setVisible(not self.filtered)
         self.fold.setText("取消折叠" if self.fold.isChecked() else "折叠循环")
-        if self.filtered or self.fold.isChecked():
+        if self.filtered or self.fold.isChecked() or self.recent is None:
             self.offsets = [0]
             self._start_page(delay=delay if self.filtered else 0)
         else:
@@ -205,7 +212,7 @@ class TraceBrowser(QtCore.QObject):
         self.previous.setEnabled(len(self.offsets) > 1)
         self.following.show()
         self.following.setEnabled(False)
-        self.latest.setVisible(not self.folding)
+        self.latest.setVisible(not self.folding and (self.filtered or self.recent is not None))
         self.latest.setText("清除" if self.filtered else "最新")
         self.info.setText("正在折叠…" if self.folding else "正在检索…")
         self.timer.start(delay)
@@ -264,6 +271,8 @@ class TraceBrowser(QtCore.QObject):
             self.info.setText(f"{total:,} 条 → {count} 行")
             self.info.setToolTip(f"第 {len(self.offsets)} 页，共显示 {total:,} 条原始指令")
         else:
+            if not self.filtered and not paged:
+                prefix = "共 "
             self.info.setText(f"{prefix}{count} 条" if count else "无匹配记录")
         self.previous.setEnabled(len(self.offsets) > 1)
         self.following.setEnabled(self.next_offset is not None)
@@ -381,22 +390,32 @@ class TraceBrowser(QtCore.QObject):
         row = self.table.currentRow()
         event = self.visible[row]
         if event["status"] == "repeated":
-            from .ida_trace_loop import LoopDialog
-
-            dialog = LoopDialog(self.table, self.recorder, event)
-            dialog.exec()
-            if dialog.destination is not None:
-                self.expand(row, *dialog.destination)
-            dialog.deleteLater()
+            self.open_loop()
             return
         byte_view = reads(event) and not (self.register.currentData() and has_output(event))
         dialog_type = ReadSourceDialog if byte_view else ValueHistoryDialog
         dialog = dialog_type(self.table, self.recorder, event)
         dialog.exec()
-        if dialog.destination is not None:
+        if dialog.pinned:
+            self.pin_requested.emit(dialog.pinned)
+        elif dialog.destination is not None:
             self.show_filter(f"#{dialog.destination}")
             self.return_sequence = event["sequence"]
             self.latest.setText("返回读取" if byte_view else "返回结果")
+        dialog.deleteLater()
+
+    def open_loop(self, *, last_graph=False):
+        from .ida_trace_loop import LoopDialog
+
+        row = self.table.currentRow()
+        if not 0 <= row < len(self.visible) or self.visible[row]["status"] != "repeated":
+            return
+        dialog = LoopDialog(self.table, self.recorder, self.visible[row], last_graph=last_graph)
+        dialog.exec()
+        if dialog.pinned:
+            self.pin_requested.emit(dict(dialog.pinned, group=self.visible[row]))
+        elif dialog.destination is not None:
+            self.expand(row, *dialog.destination)
         dialog.deleteLater()
 
     def _display(self, rows, *, latest=False):
@@ -430,8 +449,13 @@ class TraceBrowser(QtCore.QObject):
                     item.setText(f"{text}  [{status}]")
                 table.setItem(row, column, item)
         if rows:
-            table.setCurrentCell(len(rows) - 1 if latest else 0, 0)
+            selected = len(rows) - 1 if latest else 0
+            if self.recent is None and self.folding:
+                selected = max(range(len(rows)), key=lambda i: rows[i].get("iterations", 0))
+            table.setCurrentCell(selected, 0)
             if latest:
                 table.scrollToBottom()
+            elif selected:
+                table.scrollToItem(table.item(selected, 0))
             else:
                 table.scrollToTop()

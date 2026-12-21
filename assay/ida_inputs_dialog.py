@@ -13,8 +13,9 @@ from unicorn import UcError
 from .case import MAX_IMAGE, MAX_SPANS, Span, call_buffer, normalize_checkpoints, number
 from .engine import ARCHITECTURES, MAX_CALL_ARGS, PAGE, Session, argument_locations
 from .ida_signature import (FunctionSignature, Parameter, bind_template_signature, decompile_signature, detect_signature,
-                            encode_integer_argument, supported_stack_arguments)
+                            encode_integer_argument, supported_stack_arguments, trial_signature)
 from .parameters import MAX_BUFFERS, bind_argument_buffers, list_templates, load_template, make_template, save_template
+from .trial_inputs import suggest_inputs
 
 
 INTEGER_TYPES = {f"{prefix}{bits}": (bits, prefix == "i")
@@ -30,6 +31,22 @@ class RunInputs:
     manual_parameters: tuple[Parameter, ...] | None = None
     pointer_buffer_sizes: tuple[tuple[int, int], ...] = ()
     checkpoints: dict[str, int] = field(default_factory=dict)
+
+
+def bind_inputs(case, values, arg_buffers, *, memory=(), registers=None, manual_parameters=None, checkpoints=None):
+    args, buffers, bindings = bind_argument_buffers(case, values, arg_buffers, memory)
+    if len(case.spans) + len(buffers) > MAX_SPANS:
+        raise ValueError("加入缓冲区后，映射区间超过上限。")
+    linked = tuple((binding.index - 1, binding.address) for binding in bindings)
+    sizes = tuple((binding.index - 1, binding.length) for binding in bindings)
+    return RunInputs(args, registers or {}, buffers, linked, manual_parameters, sizes, checkpoints or {})
+
+
+def example_inputs(case, signature, checkpoints):
+    examples = suggest_inputs(signature.parameters)
+    values = tuple(item.value for item in examples)
+    buffers = {index: item.data for index, item in enumerate(examples, 1) if item.data}
+    return bind_inputs(case, values, buffers, checkpoints=checkpoints)
 
 
 def _number(text, label):
@@ -97,19 +114,21 @@ def _set_row(table, values, *, locked=()):
 
 
 class InputsDialog(QtWidgets.QDialog):
-    def __init__(self, parent, case, current: RunInputs):
+    def __init__(self, parent, case, current: RunInputs, *, signature=None, call_site=None):
         super().__init__(parent)
+        self.call_site = call_site
         self.case = case
         self.inputs = current
         self.arch = ARCHITECTURES[case.arch]
         self.manual_parameters = current.manual_parameters
-        self.signature = detect_signature(case) if self.manual_parameters is None else FunctionSignature(
+        self.run_after_apply = False
+        self.signature = (signature or detect_signature(case)) if self.manual_parameters is None else FunctionSignature(
             "manual", "使用当前仿真的手动参数类型。", self.manual_parameters, allow_positional=True,
         )
         self.guided = (self.signature.status != "manual" or self.manual_parameters is not None) and (
             not current.args or len(current.args) == len(self.signature.parameters)
         )
-        self.setWindowTitle("运行参数")
+        self.setWindowTitle("运行参数" if call_site is None else f"补全调用参数 · {call_site:#x}")
         self.resize(850, 430)
         layout = QtWidgets.QVBoxLayout(self)
         layout.addWidget(_label(f"{case.name}   {case.start:#x}   {case.abi}"))
@@ -125,8 +144,19 @@ class InputsDialog(QtWidgets.QDialog):
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok
                                              | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
         ok = buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
-        ok.setText("应用并重置")
+        ok.setText("应用并重置" if call_site is None else "载入仿真")
         ok.setObjectName("assayInputApply")
+        self.caller_button = buttons.addButton("从调用点填入…", QtWidgets.QDialogButtonBox.ButtonRole.HelpRole)
+        self.caller_button.setObjectName("assayCallerInputs")
+        self.caller_button.setVisible(call_site is None and case.arch == "x86_64"
+                                      and not case.is_selection and case.debugger_stack is None)
+        self.caller_button.clicked.connect(self._caller_inputs)
+        self.path_button = buttons.addButton("按路径补空项", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        self.path_button.setObjectName("assayFillPath")
+        self.path_button.hide()
+        self.apply_run = buttons.addButton("应用并运行", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        self.apply_run.setObjectName("assayInputRun")
+        self.apply_run.clicked.connect(lambda: self._apply(run=True))
         buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(self._apply)
         buttons.rejected.connect(self.reject)
@@ -144,6 +174,11 @@ class InputsDialog(QtWidgets.QDialog):
         self.infer_button.setObjectName("assayInferInputSignature")
         self.infer_button.clicked.connect(self._infer_signature)
         header_actions.addWidget(self.infer_button)
+        self.suggest_button = QtWidgets.QPushButton("填入示例")
+        self.suggest_button.setObjectName("assaySuggestInputs")
+        self.suggest_button.setToolTip("仅填空行。保留已有数值、地址和缓冲区。")
+        self.suggest_button.clicked.connect(self._suggest)
+        header_actions.addWidget(self.suggest_button)
         self.types_button = QtWidgets.QPushButton("调整参数类型…")
         self.types_button.setObjectName("assayAdjustInputTypes")
         self.types_button.clicked.connect(self._adjust_types)
@@ -198,8 +233,11 @@ class InputsDialog(QtWidgets.QDialog):
         return linked
 
     def _render_arguments(self, entries):
+        if hasattr(self, "path_button"):
+            self.path_button.hide()
         self.signature_note.setText(self.signature.note)
-        self.infer_button.setVisible(self.signature.allow_positional and self.signature.status == "manual")
+        self.infer_button.setVisible(self.signature.allow_positional and self.signature.status != "stored")
+        self.suggest_button.setVisible(self.guided and bool(self.signature.parameters))
         self.types_button.setVisible(self.signature.allow_positional)
         self.template_button.setEnabled(self.signature.allow_positional)
         self.save_template_action.setEnabled(self.guided and bool(self.signature.parameters))
@@ -223,6 +261,114 @@ class InputsDialog(QtWidgets.QDialog):
             value, data, size = entries[index] if index < len(entries) else ("", "", "")
             locked = (0, 1, 2) if parameter.is_pointer or data or size else (0, 1, 2, 4, 5)
             _set_row(self.parameters, (parameter.name, parameter.type_name, where, value, data, size), locked=locked)
+
+    def _caller_inputs(self):
+        from .ida_call_dialog import CallInputsDialog
+        from .ida_call_inputs import list_sites
+
+        signature = self.signature
+        if not self.guided or not signature.parameters:
+            signature = trial_signature(self.case)
+        if not signature.parameters:
+            self.error.setText(signature.note if signature.status == "manual" else "签名没有参数，请先调整参数类型。")
+            return
+        entries = self._draft_arguments()
+        count = len(signature.parameters)
+        if any(any(entry) for entry in entries[count:]):
+            self.error.setText("当前填写的参数多于识别的签名，请先调整参数类型。")
+            return
+        page = list_sites(self.case, signature)
+        if not page["sites"]:
+            self.error.setText("未找到直接调用该函数的 x64 CALL 指令。")
+            return
+        entries = entries[:count] + [("", "", "")] * max(0, count - len(entries))
+        dialog = CallInputsDialog(self, self.case, signature, entries, page)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        if not self.guided or signature is not self.signature:
+            self._use_signature(signature)
+        self.fill_caller(dialog.changes)
+        site = dialog.site
+        self.offer_paths(site)
+        self.error.setText(f"已从 {site['caller']} 的 {site['call_site']} 填入 {len(dialog.changes)} 项。"
+                           "其余参数保持原样，请核对后运行。")
+
+    def fill_caller(self, changes):
+        for index, row in changes.items():
+            parameter = self.signature.parameters[index]
+            if parameter.is_pointer:
+                buffer = row.get("buffer") or row["candidate_buffer"]
+                self.parameters.item(index, 3).setText("")
+                self.parameters.item(index, 4).setText(bytes.fromhex(buffer["data_hex"]).hex(" "))
+                self.parameters.item(index, 5).setText(str(buffer["size"]))
+            else:
+                value = _value_text(int(row["value"], 16), parameter, self.arch.bits)
+                self.parameters.item(index, 3).setText(value)
+
+    def offer_paths(self, site):
+        from .ida_call_dialog import path_evidence
+
+        self.path_button.hide()
+        choices = {}
+        hints = []
+        for index, row in enumerate(site["arguments"]):
+            cell = self.parameters.item(index, 3)
+            cell.setToolTip(path_evidence(row))
+            if "value" in row or not row.get("path_values"):
+                continue
+            values = dict.fromkeys(v.get("value", "未确认") for v in row["path_values"])
+            hints.append(f"{row['name']}    " + " / ".join(values))
+            for variant in row.get("path_values", ()):
+                if "value" in variant:
+                    choices.setdefault(variant["path"], {})[index] = variant
+        if not choices:
+            return
+        summary = "      ".join(hints)
+        self.argument_help.setText("分支取值    " + (summary if len(summary) <= 72 else summary[:69] + "…")
+                                   + "    ·    悬停在值上查看来源指令")
+        menu = QtWidgets.QMenu(self.path_button)
+        for path in site["setup_paths"]:
+            number = path["path"]
+            changes = choices.get(number, {})
+            assignments = [f"{self.signature.parameters[i].name}={entry['value']}" for i, entry in changes.items()]
+            summary = "   ".join(assignments) or "无可填常量"
+            via = " ← ".join(path["via"])
+            action = menu.addAction(f"路径 {number}   经 {via}    {summary}".replace("&", "&&"))
+            action.setEnabled(bool(changes))
+            action.triggered.connect(lambda _, n=number, c=changes: self._fill_path(n, c))
+        self.path_button.setMenu(menu)
+        self.path_button.show()
+
+    def _fill_path(self, number, changes):
+        entries = self._draft_arguments()
+        empty = {i: row for i, row in changes.items() if not any(entries[i])}
+        self.fill_caller(empty)
+        self.error.setText(f"按路径 {number} 补入 {len(empty)} 项，保留已有输入。请核对后运行。")
+
+    def _suggest(self):
+        entries = self._draft_arguments()
+        limit = 4
+        try:
+            for _, data, size in entries:
+                if data or size:
+                    length = _number(size, "缓冲区大小") if size else None
+                    limit = min(limit, len(call_buffer(data, length, PAGE)))
+        except ValueError as error:
+            self.error.setText(str(error))
+            return
+        examples = suggest_inputs(self.signature.parameters, max_count=limit)
+        filled = 0
+        for row, (entry, item) in enumerate(zip(entries, examples)):
+            if any(entry):
+                continue
+            if item.data:
+                self.parameters.item(row, 4).setText(_hex_text(item.data))
+                self.parameters.item(row, 5).setText(str(len(item.data)))
+            else:
+                self.parameters.item(row, 3).setText(str(item.value))
+            self.parameters.item(row, 0).setToolTip(item.reason)
+            filled += 1
+        self.error.setText(f"已填入 {filled} 个示例参数。请核对类型、数值和长度单位。")
 
     def _draft_arguments(self):
         if self.guided:
@@ -288,8 +434,8 @@ class InputsDialog(QtWidgets.QDialog):
 
     def _infer_signature(self):
         try:
-            signature = decompile_signature(self.case)
-        except (ValueError, RuntimeError) as error:
+            signature = decompile_signature(self.case, trial=not self.case.is_selection)
+        except (ValueError, RuntimeError, ImportError) as error:
             self.error.setText(str(error))
             return
         if signature.status == "guessed":
@@ -470,19 +616,18 @@ class InputsDialog(QtWidgets.QDialog):
             registers[name] = _number(value.strip(), f"寄存器 {name.upper()} 的值")
         return registers
 
-    def _apply(self):
+    def _apply(self, *, run=False):
         try:
             values, arg_buffers = self._parameter_values()
-            args, buffers, bindings = bind_argument_buffers(self.case, values, arg_buffers, self._manual_buffers())
-            registers = self._register_values()
-            checkpoints = self._checkpoint_values()
-            if len(self.case.spans) + len(buffers) > MAX_SPANS:
-                raise ValueError("加入缓冲区后，映射区间超过上限。")
-            Session(self.case, buffers, registers, args=args)
+            if self.call_site is not None and self.guided and self.signature.parameters and not values:
+                raise ValueError("请先补齐调用参数。")
+            inputs = bind_inputs(self.case, values, arg_buffers, memory=self._manual_buffers(),
+                                 registers=self._register_values(), manual_parameters=self.manual_parameters,
+                                 checkpoints=self._checkpoint_values())
+            Session(self.case, inputs.buffers, inputs.registers, args=inputs.args)
         except (ValueError, UcError) as error:
             self.error.setText(str(error))
             return
-        linked = tuple((binding.index - 1, binding.address) for binding in bindings)
-        sizes = tuple((binding.index - 1, binding.length) for binding in bindings)
-        self.inputs = RunInputs(args, registers, buffers, linked, self.manual_parameters, sizes, checkpoints)
+        self.inputs = inputs
+        self.run_after_apply = run
         self.accept()
