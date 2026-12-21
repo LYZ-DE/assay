@@ -33,6 +33,20 @@ def argument_locations(arch: str, abi: str, count: int) -> tuple[str | int, ...]
     return registers + tuple(stack_start + width * index for index in range(count - len(registers)))
 
 
+def validate_argument_registers(arch, abi, count, registers):
+    """Both backends must reject overrides of explicitly prepared ABI arguments."""
+    locations = argument_locations(arch, abi, count)
+    if not count:
+        return
+    fixed = {location for location in locations if isinstance(location, str)}
+    fixed.add({"x86": "esp", "x86_64": "rsp", "arm64": "sp"}[arch])
+    if arch == "arm64":
+        fixed.add("x30")
+    conflicts = sorted(fixed.intersection(name.lower() for name in registers))
+    if conflicts:
+        raise ValueError(f"Initial register overrides conflict with the call frame: {', '.join(conflicts)}")
+
+
 def _word(data: bytes, index: int) -> int:
     return int.from_bytes(data[index:index + 4], "little")
 

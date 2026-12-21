@@ -59,6 +59,20 @@ def test_invalid_range_cannot_run_previous_session_and_cancel_restores_it(dock):
     assert dock.run_button.isEnabled() and dock.inputs_shortcut.isEnabled()
 
 
+def test_primary_button_uses_trial_for_an_unconfigured_whole_function(dock):
+    dock.load(CASE)
+    assert dock.run_button.text() == "试运行"
+    assert not dock.raw_run_button.isHidden()
+    with mock.patch.object(dock, "_trial") as trial:
+        dock.run_button.click()
+        trial.assert_called_once_with()
+    with mock.patch.object(dock, "_trial") as trial, mock.patch.object(dock, "_run_chunk") as run:
+        dock.raw_run_button.click()
+        assert not trial.called
+        run.assert_called_once_with()
+    assert dock.running
+
+
 def test_trace_selection_shows_the_matching_register_change_after_resize(dock):
     code = bytes.fromhex("55 48 89 e5 5d c3")  # push rbp, mov rbp,rsp, pop rbp, ret
     case = Case("x86_64", "win64", ENTRY, ENTRY + len(code), (Span(ENTRY, code, "code"),), "frame")

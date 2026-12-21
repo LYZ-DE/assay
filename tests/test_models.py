@@ -119,6 +119,18 @@ class ModelSolverTests(unittest.TestCase):
         self.assertEqual(report["replay"]["stop"]["checkpoint"]["address"], hex(OK))
         self.assertEqual(report["differences"], [])
 
+    def test_replay_budget_reports_the_existing_cap(self):
+        from assay.ida_present import replay_notes
+        from assay.engine import MAX_STEPS, MAX_TIMEOUT_MS
+        from dataclasses import replace
+        model = replace(self.model, instructions=MAX_STEPS + 1, timeout_ms=MAX_TIMEOUT_MS + 1)
+        with mock.patch("assay.angr_runner.invoke_path", return_value=candidate(0x41)):
+            report = solve_model(CONFIG, model)
+        self.assertEqual(report["replay_budget"], {
+            "requested": {"instructions": MAX_STEPS + 1, "timeout_ms": MAX_TIMEOUT_MS + 1},
+            "effective": {"instructions": MAX_STEPS, "timeout_ms": MAX_TIMEOUT_MS}})
+        self.assertTrue(any("实际复跑上限" in note for note in replay_notes(report)))
+
     def test_candidate_that_misses_the_goal_stays_pending_with_differences(self):
         report = self.solve(candidate(0x42))
         self.assertEqual(report["status"], "candidate_pending")

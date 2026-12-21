@@ -192,6 +192,27 @@ class InfluenceDiagnosticsTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("angr"), "需要 angr 运行时")
 class ConcreteRunTests(unittest.TestCase):
+    def test_overrides_cannot_replace_call_arguments(self):
+        from assay.angr_backend import run
+
+        code = bytes.fromhex("8bc1c3")
+        case = Case("x86_64", "win64", ENTRY, ENTRY + len(code), (Span(ENTRY, code, "code"),), "identity")
+        with self.assertRaisesRegex(ValueError, "conflict.*rcx"):
+            run(case, [5], registers={"RCX": 9})
+        self.assertEqual(run(case, [5])["return_value"], "0x5")
+
+    def test_unresolved_memory_length_is_a_reported_stop(self):
+        from angr import claripy
+        from types import SimpleNamespace
+        from assay.angr_backend import _guard_memory, _StateStop
+
+        state = SimpleNamespace(inspect=SimpleNamespace(mem_read_address=0x1000,
+                                                        mem_read_length=claripy.BVS("length", 64)))
+        with self.assertRaises(_StateStop) as raised:
+            _guard_memory(state, "read", [(0x1000, 0x2000)], pins=[])
+        self.assertEqual(raised.exception.reason, "symbolic_state")
+        self.assertEqual(raised.exception.detail["evidence_kind"], "unresolved_memory_size")
+
     def test_a_concrete_run_accepts_no_stubs(self):
         from assay.angr_backend import run
 

@@ -124,6 +124,12 @@ def _replay(config: RunConfig, model: Model) -> dict:
                               avoid=model.avoid)
 
 
+def _replay_budget(instructions, timeout_ms):
+    return {"requested": {"instructions": instructions, "timeout_ms": timeout_ms},
+            "effective": {"instructions": min(instructions, MAX_STEPS),
+                          "timeout_ms": min(timeout_ms, MAX_TIMEOUT_MS)}}
+
+
 def solve_model(config: RunConfig, model: Model, stubs=None, syscalls=None) -> dict:
     """Solve a model against a saved configuration and report the evidence for the answer.
 
@@ -136,6 +142,7 @@ def solve_model(config: RunConfig, model: Model, stubs=None, syscalls=None) -> d
               "stop_address": hex(config.case.end)}
     report = {"version": 1, "model": model.describe(), "target": target, "status": "missing_state",
               "solver": None, "pins": None, "candidate": None, "replay": None, "differences": [],
+              "replay_budget": _replay_budget(model.instructions, model.timeout_ms),
               **environment_notes(config)}
     if not model.fields:
         report["detail"] = "模型没有声明待求解字段。"
@@ -244,7 +251,8 @@ def discover_fields(config: RunConfig, find, *, avoid=(), chunk_size: int = 256,
                                        "stop_address": hex(config.case.end)},
               "find": hex(goal), "avoid": spec["avoid"], "status": "missing_state", "scope": scope,
               "fields": [], "symbolized": None, "discovery": None, "pins": None, "baseline": None,
-              "replay": None, "differences": [], **environment_notes(config)}
+              "replay": None, "differences": [], "replay_budget": _replay_budget(instructions, timeout_ms),
+              **environment_notes(config)}
     if scope == "accessed":
         regions, stop = _accessed_regions(config, instructions, timeout_ms)
         spec["regions"] = [list(item) for item in regions]
@@ -357,7 +365,8 @@ def solve_branch(config: RunConfig, model: Model, address, *, other=None, stubs=
                          "stop_address": hex(config.case.end)},
               "status": "missing_state", "branch": {"address": hex(address)}, "baseline": None,
               "solver": None, "diagnostics": None, "pins": None, "candidate": None, "replay": None,
-              "differences": [], **environment_notes(config)}
+              "differences": [], "replay_budget": _replay_budget(model.instructions, model.timeout_ms),
+              **environment_notes(config)}
     baseline = _branch_run(config, address, None, instructions, timeout_ms)
     report["baseline"] = baseline
     if baseline["observed"] is None:

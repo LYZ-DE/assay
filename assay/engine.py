@@ -6,7 +6,7 @@ from time import monotonic
 import unicorn as uc
 from unicorn import arm64_const, x86_const
 
-from .abi import ABIS, MAX_CALL_ARGS, argument_locations
+from .abi import ABIS, MAX_CALL_ARGS, argument_locations, validate_argument_registers
 from .case import MAX_IMAGE, MAX_SPANS, Case, Span, normalize_checkpoints, number
 from .stop_info import RESUMABLE_STOPS, summarize_stop
 from .stubs import (ANGR_ONLY, BEHAVIORS, MAX_STUB_CALLS, Stub, StubContext, StubError, bind_stubs,
@@ -177,13 +177,7 @@ class Session:
         self.initial_args = tuple(number(value) for value in args)
         if any(value >= 1 << self.arch.bits for value in self.initial_args):
             raise ValueError(f"Integer arguments must fit {self.arch.bits} bits")
-        if self.initial_args:
-            fixed = {location for location in self._arg_locations if isinstance(location, str)}
-            fixed.add(self.arch.sp)
-            if case.arch == "arm64":
-                fixed.add("x30")
-            if conflicts := sorted(fixed.intersection(name.lower() for name in self.initial_regs)):
-                raise ValueError(f"Initial register overrides conflict with the call frame: {', '.join(conflicts)}")
+        validate_argument_registers(case.arch, case.abi, len(self.initial_args), self.initial_regs)
         self.breakpoints: set[int] = set()
         self._checkpoint_labels: dict[int, str] = {}
         self.coverage: set[tuple[int | None, int]] | None = None

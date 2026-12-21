@@ -214,7 +214,7 @@ class AssayPanel(ida_kernwin.PluginForm):
         controls = QtWidgets.QHBoxLayout(self.controls)
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(4)
-        self.run_button = _button("运行", "assayRun", self._run)
+        self.run_button = _button("运行", "assayRun", self._run_default)
         self.run_button.setStyleSheet(
             "QPushButton:enabled { background-color: #167282; color: #ffffff;"
             " border: 1px solid #167282; border-radius: 3px; font-weight: bold; padding: 3px 8px; }"
@@ -293,7 +293,8 @@ class AssayPanel(ida_kernwin.PluginForm):
         for button in (self.run_button, self.step_button, self.range_button, self.inputs_shortcut,
                        self.layout_button, self.tools_button):
             padding = 26 if button.menu() or button is self.run_button else 16
-            button.setFixedWidth(button.fontMetrics().horizontalAdvance(button.text()) + padding)
+            label = "试运行" if button is self.run_button else button.text()
+            button.setFixedWidth(button.fontMetrics().horizontalAdvance(label) + padding)
             controls.addWidget(button)
         controls.addStretch(1)
 
@@ -314,9 +315,9 @@ class AssayPanel(ida_kernwin.PluginForm):
         status_layout.addWidget(self.status_title)
         status_layout.addWidget(self.status_detail)
         actions = QtWidgets.QHBoxLayout()
-        self.trial_button = _button("试运行", "assayTrial", self._trial)
-        self.trial_button.setToolTip("从 IDA 或 Hex-Rays 识别签名，使用示例参数执行最多 10,000 条指令。")
-        actions.addWidget(self.trial_button)
+        self.raw_run_button = _button("直接运行", "assayRawRun", self._run)
+        self.raw_run_button.setToolTip("沿用当前初始状态运行，不自动填入示例参数。")
+        actions.addWidget(self.raw_run_button)
         self.caller_jump = _button("回到调用点", "assayCallerJump", lambda: self._jump_assembly(self.call_origin))
         actions.addWidget(self.caller_jump)
         self.jump_button = _button("跳到停点", "assayJump", self._jump_stop)
@@ -548,6 +549,17 @@ class AssayPanel(ida_kernwin.PluginForm):
         self._render_scope()
         self._render()
         self.tabs.setCurrentWidget(self.scope_page)
+
+    def _can_trial(self):
+        return (self.session is not None and not self.capture_error and not self.pending_boundaries
+                and not self.running and self.last_result is None and self.run_inputs is None
+                and not self.session.case.is_selection and self.session.case.debugger_stack is None)
+
+    def _run_default(self):
+        if self._can_trial():
+            self._trial()
+        else:
+            self._run()
 
     def _run(self):
         self.trial_remaining = None
@@ -1401,11 +1413,11 @@ class AssayPanel(ida_kernwin.PluginForm):
         pending = bool(self.pending_boundaries)
         available = session is not None and self.capture_error is None and not pending
         ready = available and session.reason in CONTINUABLE
-        can_try = (available and not self.running and self.last_result is None and self.run_inputs is None
-                   and not session.case.is_selection and session.case.debugger_stack is None)
-        self.trial_button.setVisible(can_try)
+        can_try = self._can_trial()
+        self.raw_run_button.setVisible(can_try)
         self.caller_jump.setVisible(available and self.call_origin is not None and not self.running)
-        self.run_button.setText("暂停" if self.running else "运行")
+        self.run_button.setText("暂停" if self.running else "试运行" if can_try else "运行")
+        self.run_button.setToolTip("识别签名，使用示例参数执行最多 10,000 条指令。" if can_try else "运行或暂停当前仿真。")
         self.run_button.setEnabled(ready or self.running)
         self.range_button.setEnabled(not self.running)
         self.cancel_range.setVisible(pending)

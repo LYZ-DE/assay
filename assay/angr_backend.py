@@ -4,6 +4,7 @@ from collections import deque
 from time import monotonic
 
 from .case import IMAGE_SPAN_KINDS, MAX_IMAGE, MAX_SPANS, Case, number
+from .abi import validate_argument_registers
 from .stop_info import summarize_stop
 
 
@@ -173,6 +174,9 @@ def pin_summary(pins) -> dict:
 def _guard_memory(state, event, readable, writable=None, pins=None, code=()):
     address = _inspect_field(state, f"mem_{event}_address")
     length = _inspect_field(state, f"mem_{event}_length")
+    if not isinstance(length, int) and (length is None or length.symbolic):
+        raise _StateStop("symbolic_state", {"access": event, "description": "Memory access size is unresolved",
+                                           "evidence_kind": "unresolved_memory_size"}, state)
     if pins is not None:
         allowed = writable if (event == "write" and writable is not None) else readable
         # A data pointer is far more likely to address data than the captured instructions.
@@ -180,9 +184,6 @@ def _guard_memory(state, event, readable, writable=None, pins=None, code=()):
         if address is not None and not isinstance(address, int) and address.symbolic:
             address = _pin_expression(state, address, allowed, pins, "address", preferred)
             _set_inspect_field(state, f"mem_{event}_address", address)
-        if length is not None and not isinstance(length, int) and length.symbolic:
-            length = _pin_expression(state, length, (), pins, "size")
-            _set_inspect_field(state, f"mem_{event}_length", length)
     if isinstance(address, int):
         concrete_address = address
     else:
@@ -190,10 +191,6 @@ def _guard_memory(state, event, readable, writable=None, pins=None, code=()):
     if not isinstance(length, int):
         length = None if length is None or length.symbolic else state.solver.eval(length)
     if concrete_address is None or length is None:
-        if pins is not None:
-            # A search may reach an access whose size angr has not resolved yet; the concrete
-            # replay still checks every access, so let the search keep going.
-            return
         raise _StateStop("symbolic_state", {"access": event, "description": "Address or size is symbolic"}, state)
     if length and not any(start <= concrete_address and concrete_address + length <= end for start, end in readable):
         cause = "unmapped_memory"
@@ -225,6 +222,7 @@ def prepare_state(case, args=None, registers=None, pins=None):
 
     if (case.arch, case.abi) not in CALL_CONVENTIONS:
         raise ValueError(f"Unsupported architecture or ABI: {case.arch}/{case.abi}")
+    validate_argument_registers(case.arch, case.abi, len(args or ()), registers or {})
     arch_name, pc_name, sp_name, return_register, names = ARCHITECTURES[case.arch]
     names = names.split()
     # CLE only needs an architecture and a minimal blob. The captured bytes

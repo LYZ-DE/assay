@@ -16,6 +16,23 @@ def internal_target(result):
 def replay_notes(report: dict) -> list[str]:
     """Explain verification gaps consistently across the three candidate dialogs."""
     notes = list(report.get("environment_warnings", ()))
+    budget = report.get("replay_budget")
+    if budget and budget["requested"] != budget["effective"]:
+        requested, effective = budget["requested"], budget["effective"]
+        notes.append(f"请求预算 {requested['instructions']} 条 / {requested['timeout_ms']} ms。"
+                     f"实际复跑上限 {effective['instructions']} 条 / {effective['timeout_ms']} ms。")
+    if report.get("status") == "candidate_pending":
+        reason = (report.get("replay") or {}).get("stop", {}).get("reason")
+        if reason in {"instruction_limit", "timeout"}:
+            notes.append("复跑预算耗尽，候选结果仍待确认。")
+        elif reason:
+            notes.append(f"复跑停止原因 {reason}，请核对停点。")
+    search = (report.get("solver") or report.get("discovery") or {}).get("search") or {}
+    unknown_size = next((item for item in search.get("blocked", ())
+                         if isinstance(item.get("detail"), dict)
+                         and item["detail"].get("evidence_kind") == "unresolved_memory_size"), None)
+    if unknown_size:
+        notes.append(f"指令 {unknown_size.get('pc', '?')} 的访存长度未确认，该路径停止。")
     for item in report.get("differences") or ():
         if item.get("field") == "avoid":
             notes.append(f"复跑先到达避开地址 {item['actual']}，候选未通过验证。")
