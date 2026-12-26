@@ -38,11 +38,11 @@ uv pip install --python (Join-Path $runtime 'Scripts\python.exe') angr==10.0.7
 
 ## 安装
 
-把 `assay.dll` 复制到 `%APPDATA%\Hex-Rays\IDA Pro\plugins`（设置过 `IDAUSR` 时用该目录下的 `plugins`），重启 IDA。发行包 `Assay-<版本>-windows-x64.zip` 解压后即含该 DLL 和 `SHA256SUMS.txt`。
+退出 IDA，把发行包 `Assay-<版本>-windows-x64.zip` 中的 `assay.dll` 复制到 `%APPDATA%\Hex-Rays\IDA Pro\plugins`（设置过 `IDAUSR` 时用该目录下的 `plugins`），再启动 IDA。0.33.1 的 DLL 未签名。已有旧版请先看[升级与回退](QUICKSTART.md#升级与回退)。
 
 `plugins` 里不要同时留着源码版 `assay_ida.py` 或旧版插件文件，否则会有两个插件同时注册 Alt+Shift+U。
 
-案例、运行配置和共享轨迹默认保存在 `%LOCALAPPDATA%\Assay\cases`，可用 `ASSAY_CASE_DIR` 指定其他目录。
+DLL 版的案例、运行配置和共享轨迹默认保存在 `%LOCALAPPDATA%\Assay\cases`，可用 `ASSAY_CASE_DIR` 指定其他目录。旧安装也可能沿用 `%LOCALAPPDATA%\Lqemu\cases`。在面板打开后，可按[升级说明](QUICKSTART.md#升级与回退)核对实际路径。
 
 ## 使用
 
